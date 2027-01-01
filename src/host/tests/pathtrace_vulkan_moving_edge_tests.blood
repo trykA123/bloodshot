@@ -294,6 +294,83 @@ test "bloodshot: Vulkan moving numerical edge cases (collinear, huge aspect, Dek
         s_ign_far.push_area_light(p_col, AreaLight { position: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0), width: 1.0, height: 1.0, flux: v3(12.0, 12.0, 12.0), ignore: 7u8 })
         let ign_far = trace_size(g_col, s_ign_far, 8u32, 8u32)?
         assert max_rgb_delta(ign_none, ign_far) == 0.0f32
+
+        // 9. Exact frexp-separated wtDet2 (Codex R8 P1-1):
+        // (-h, -L, 0), (1.5h, L, 0), (1, 0, 0) with h = 2^-126, L = 2^24, ray (0,0,1) -> -Z
+        // is strictly exterior and MUST miss (pure green sky).
+        let g_r8 = Geometry3D {}
+        let h126: f32 = 1.1754944e-38f32 // 2^-126
+        let m_r8_det = Mesh3D {}
+        m_r8_det.vertex(v3(-h126, -x24, 0.0), cz, 0.0, 0.0)
+        m_r8_det.vertex(v3(1.5f32 * h126, x24, 0.0), cz, 0.5, 0.5)
+        m_r8_det.vertex(v3(1.0, 0.0, 0.0), cz, 1.0, 1.0)
+        m_r8_det.triangle(0, 1, 2)
+        let id_r8_det = g_r8.add(move m_r8_det)
+        let s_r8_det = Scene3D {}
+        s_r8_det.begin(
+            Camera3D { eye: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0), focus_distance: 1.0, fov_y_deg: 2.0e-36f32 },
+            Trace3D { sample_key: .Some(1230u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 1.0, 0.0) },
+        )
+        s_r8_det.moving_instance(id_r8_det, Transform3D {}, Transform3D {}, Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(2.0, 0.0, 0.0) })
+        let r8_det_mean = openpbr_mean(trace_size(g_r8, s_r8_det, 1u32, 16u32)?)
+        assert r8_det_mean.x < 1.0e-5 && r8_det_mean.y > 0.99
+
+        // 10. Exact 8-term Shewchuk expansion in wtRowRel (Codex R8 P1-2):
+        // s = 1 + 2^-23, e = 2^-75, basis cols (0,0,s), (1,0,1), (0,1,0), origin (0,0,-(1+2^-22)),
+        // tri (s,e,0), (s,1,1), (s,-1,1), +Z ray from (e, 0.5, 2^-46) -> hits at exact t = e (RED).
+        let e75: f32 = 2.6469779601696886e-23f32 // 2^-75
+        let rz_m46: f32 = eps23 * eps23          // 2^-46
+        let m_r8_exp = Mesh3D {}
+        m_r8_exp.vertex(v3(s_p13, e75, 0.0), v3(-1.0, 0.0, 0.0), 0.0, 0.0)
+        m_r8_exp.vertex(v3(s_p13, 1.0, 1.0), v3(-1.0, 0.0, 0.0), 1.0, 0.0)
+        m_r8_exp.vertex(v3(s_p13, -1.0, 1.0), v3(-1.0, 0.0, 0.0), 0.0, 1.0)
+        m_r8_exp.triangle(0, 1, 2)
+        let id_r8_exp = g_r8.add(move m_r8_exp)
+        let r8_xf = Transform3D {
+            x: v3(0.0, 0.0, s_p13), y: v3(1.0, 0.0, 1.0), z: v3(0.0, 1.0, 0.0),
+            origin: v3(0.0, 0.0, trans_p13),
+        }
+        let s_r8_exp = Scene3D {}
+        s_r8_exp.begin(
+            Camera3D { eye: v3(e75, 0.5, rz_m46), target: v3(e75, 0.5, 1.0), focus_distance: 1.0, fov_y_deg: 1.0e-24f32 },
+            Trace3D { sample_key: .Some(1231u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 1.0, 0.0) },
+        )
+        s_r8_exp.moving_instance(id_r8_exp, r8_xf, r8_xf, Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(2.0, 0.0, 0.0) })
+        let r8_exp_mean = openpbr_mean(trace_size(g_r8, s_r8_exp, 4u32, 4u32)?)
+        assert r8_exp_mean.x > 1.99 && r8_exp_mean.y < 1.0e-5
+
+        // 11. Callback-order-invariant skipped in shadow traversal (Codex R8 P1-3):
+        // area light at z = 2, thin glass slab at z = 1, ignored caster at z = 1 + 2^-20.
+        // Both draw orders (slab before caster vs caster before slab) MUST produce exact 0.0 delta.
+        let z_ign_r8: f32 = 1.0f32 + 1.0f32 / 1048576.0f32
+        let thin_mat = Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.45, thin_thickness: 0.002,
+            transmission: 1.0, transparent_shadows: true,
+        }
+        let s_ord_a = Scene3D {}
+        s_ord_a.begin(
+            Camera3D { eye: v3(0.0, 0.0, 0.5), target: v3(0.0, 0.0, 0.0), focus_distance: 0.5, fov_y_deg: 20.0 },
+            Trace3D { sample_key: .Some(1232u64), spp: 8u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+        )
+        s_ord_a.instance(p_col, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.6 })
+        s_ord_a.instance(p_col, Transform3D.at(v3(0.0, 0.0, 1.0)).scaled(4.0, 4.0, 1.0), thin_mat)
+        s_ord_a.instance(p_col, Transform3D.at(v3(0.0, 0.0, z_ign_r8)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, camera_visible: false, shadow_group: 7u8 })
+        s_ord_a.moving_instance(p_col, Transform3D.at(v3(10.0, 0.0, 0.0)), Transform3D.at(v3(10.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
+        s_ord_a.push_area_light(p_col, AreaLight { position: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), width: 1.0, height: 1.0, flux: v3(24.0, 24.0, 24.0), ignore: 7u8 })
+        let ord_a = trace_size(g_col, s_ord_a, 8u32, 8u32)?
+
+        let s_ord_b = Scene3D {}
+        s_ord_b.begin(
+            Camera3D { eye: v3(0.0, 0.0, 0.5), target: v3(0.0, 0.0, 0.0), focus_distance: 0.5, fov_y_deg: 20.0 },
+            Trace3D { sample_key: .Some(1232u64), spp: 8u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+        )
+        s_ord_b.instance(p_col, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.6 })
+        s_ord_b.instance(p_col, Transform3D.at(v3(0.0, 0.0, z_ign_r8)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, camera_visible: false, shadow_group: 7u8 })
+        s_ord_b.instance(p_col, Transform3D.at(v3(0.0, 0.0, 1.0)).scaled(4.0, 4.0, 1.0), thin_mat)
+        s_ord_b.moving_instance(p_col, Transform3D.at(v3(10.0, 0.0, 0.0)), Transform3D.at(v3(10.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
+        s_ord_b.push_area_light(p_col, AreaLight { position: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), width: 1.0, height: 1.0, flux: v3(24.0, 24.0, 24.0), ignore: 7u8 })
+        let ord_b = trace_size(g_col, s_ord_b, 8u32, 8u32)?
+        assert openpbr_mean(ord_a).x > 0.05 && max_rgb_delta(ord_a, ord_b) == 0.0f32
     }
 }
 

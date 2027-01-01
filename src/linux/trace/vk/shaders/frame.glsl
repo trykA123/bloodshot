@@ -132,12 +132,17 @@ mat3 srtEval(vec4 q0,vec4 q1,vec3 s0,vec3 s1,float t) {
         vec3(2.*(xy-wz),1.-2.*(xx+zz),2.*(yz+wx))*sc.y,
         vec3(2.*(xz+wy),2.*(yz-wx),1.-2.*(xx+yy))*sc.z);
 }
+float wtFrexp(float x,out int e) {
+    if (abs(x)<1.e-30) {
+        float m=frexp(x*1.8446744e19,e);
+        e-=64;
+        return m;
+    }
+    return frexp(x,e);
+}
 int wtScaleExp(float mag) {
     int e=0;
-    if (mag<1.e-30) {
-        frexp(mag*1.8446744e19,e);
-        e-=64;
-    } else frexp(mag,e);
+    wtFrexp(mag,e);
     return e;
 }
 float wtPow2(float x,int e) {
@@ -145,6 +150,14 @@ float wtPow2(float x,int e) {
     e-=e1;
     int e2=clamp(e,-100,100);
     return ldexp(ldexp(ldexp(x,e1),e2),clamp(e-e2,-100,100));
+}
+float wtScaleSigned(float r,int e) {
+    if (r==0.) return 0.;
+    if (e>130) return copySign1(r)*3.4028234e38;
+    if (e<-160) return copySign1(r)*1.1754944e-38;
+    float s=wtPow2(r,e);
+    if (s==0.) return copySign1(r)*1.1754944e-38;
+    return isinf(s) ? copySign1(r)*3.4028234e38 : s;
 }
 vec2 wtPow2V2(vec2 v,int e) {
     int e1=clamp(e,-100,100);

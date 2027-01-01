@@ -69,11 +69,11 @@ vec2 wtTwoProd(float a,float b) {
 }
 vec2 wtTwoProdSafe(float a,float b) {
     if (a==0. || b==0.) return vec2(0.);
-    float aa=abs(a),ab=abs(b);
-    if (aa>=1.e-15 && aa<=1.e15 && ab>=1.e-15 && ab<=1.e15) return wtTwoProd(a,b);
-    int ea=wtScaleExp(aa),eb=wtScaleExp(ab);
-    vec2 p=wtTwoProd(wtPow2(a,-ea),wtPow2(b,-eb));
-    return vec2(wtPow2(p.x,ea+eb),wtPow2(p.y,ea+eb));
+    int ea,eb;
+    float ma=wtFrexp(a,ea),mb=wtFrexp(b,eb);
+    vec2 p=wtTwoProd(ma,mb);
+    int e=ea+eb;
+    return vec2(wtPow2(p.x,e),wtPow2(p.y,e));
 }
 vec2 wtDfAdd(vec2 a,vec2 b) {
     vec2 s=wtTwoSum(a.x,b.x),t=wtTwoSum(a.y,b.y);
@@ -82,73 +82,77 @@ vec2 wtDfAdd(vec2 a,vec2 b) {
     precise float w=t.y+v.y;
     return wtTwoSum(v.x,w);
 }
-// Exact double-float row: m0*ap.x + m1*ap.y + m2*ap.z + orig - rayO.
-// Preserves full product residuals (e.g. (1+2^-23)^2 - (1+2^-22) = 2^-46) as
-// well as large opposing offsets (local -2^20 + origin +2^20 - rayO 2^-6).
-vec2 wtRowRel(float m0,float m1,float m2,vec3 ap,float orig,float rayO,out float absSum) {
-    vec2 p0=wtTwoProdSafe(m0,ap.x),p1=wtTwoProdSafe(m1,ap.y),p2=wtTwoProdSafe(m2,ap.z);
-    absSum=abs(p0.x)+abs(p1.x)+abs(p2.x)+abs(orig)+abs(rayO);
-    vec2 sum=wtDfAdd(wtDfAdd(p0,p1),p2);
-    vec2 off=wtTwoSum(orig,-rayO);
-    return wtDfAdd(sum,off);
+float wtPop(inout float q,float e) {
+    vec2 w=wtTwoSum(q,e);
+    q=w.x;
+    return w.y;
 }
-// Fixed-function and Woop ray-query intersectors can report a small positive
-// t for a triangle at or behind the ray origin when the ray's dominant axis
-// runs along a wide, high-aspect-ratio triangle (e.g. a 200 x 0.12 strip).
-// Verify against the plane of the two shortest edges anchored at their shared
-// vertex (mirrors tri_hit_behind in pathtrace_surface_facet.metal.inc) without
-// inflating the ray-origin offset.
-bool triHitBehind(uint id,uint tri,Ray r) {
-    uvec3 ix=corners(id,tri);
-    vec3 p0=vertices[ix.x].a.xyz,p1=vertices[ix.y].a.xyz,p2=vertices[ix.z].a.xyz;
-    Pose mp=poseAt(objects[id],rayTime);
-    mat3 tr=mp.basis;
-    vec3 e0=tr*(p1-p0),e1=tr*(p2-p1),e2=tr*(p0-p2);
-    float me=max(peak(abs(e0)),max(peak(abs(e1)),peak(abs(e2))));
-    if (!(me>0.) || isinf(me)) return false;
-    int ee=wtScaleExp(me);
-    vec3 s0=wtPow2V3(e0,-ee),s1=wtPow2V3(e1,-ee),s2=wtPow2V3(e2,-ee);
-    float l0=dot(s0,s0),l1=dot(s1,s1),l2=dot(s2,s2);
-    vec3 ng,ap;
-    if (l0>=l1 && l0>=l2) { ng=cross(e1,e2); ap=p2; }
-    else if (l1>=l2) { ng=cross(e2,e0); ap=p0; }
-    else { ng=cross(e0,e1); ap=p1; }
-    vec3 absRow;
-    vec2 rx=wtRowRel(tr[0].x,tr[1].x,tr[2].x,ap,mp.origin.x,r.o.x,absRow.x);
-    vec2 ry=wtRowRel(tr[0].y,tr[1].y,tr[2].y,ap,mp.origin.y,r.o.y,absRow.y);
-    vec2 rz=wtRowRel(tr[0].z,tr[1].z,tr[2].z,ap,mp.origin.z,r.o.z,absRow.z);
-    vec3 relHi=vec3(rx.x,ry.x,rz.x),relLo=vec3(rx.y,ry.y,rz.y);
-    float dn=dot(r.d,ng),num=dot(relHi,ng)+dot(relLo,ng);
-    if (!(abs(dn)>=1.e-30 && abs(dn)<1.e30 && abs(num)<1.e30)) return false;
-    float errNum=4.e-7*dot(abs(relHi),abs(ng))+1.e-12*dot(absRow,abs(ng));
-    return (num==0. && errNum==0.) || ((num<0.)!=(dn<0.) && abs(num)>errNum);
+// 5-sweep Ogita-Rump-Oishi SumK distillation on 8 scalar floats (no arrays,
+// NoContraction, 0 Fma). Eliminates arbitrary multi-level cancellation across
+// all 8 summands while keeping loop body tiny (7 wtTwoSum ops) for fast JIT.
+vec2 wtExpand8(float e0,float e1,float e2,float e3,float e4,float e5,float e6,float e7) {
+    for (int p=0;p<5;p++) {
+        float q=e0;
+        e0=wtPop(q,e1); e1=wtPop(q,e2); e2=wtPop(q,e3); e3=wtPop(q,e4);
+        e4=wtPop(q,e5); e5=wtPop(q,e6); e6=wtPop(q,e7); e7=q;
+    }
+    float lo=e0;
+    wtPop(lo,e1); wtPop(lo,e2); wtPop(lo,e3); wtPop(lo,e4); wtPop(lo,e5); wtPop(lo,e6);
+    return wtTwoSum(e7,lo);
+}
+// Exact 8-term Shewchuk row: m0*ap.x + m1*ap.y + m2*ap.z + orig - rayO.
+// Preserves tiny summands (e.g. 2^-75) even when s*s and origin cancel 2^-46 terms.
+vec2 wtRowRel(float m0,float m1,float m2,vec3 ap,float orig,float rayO) {
+    vec2 p0=wtTwoProdSafe(m0,ap.x),p1=wtTwoProdSafe(m1,ap.y),p2=wtTwoProdSafe(m2,ap.z);
+    return wtExpand8(p0.x,p0.y,p1.x,p1.y,p2.x,p2.y,orig,-rayO);
+}
+float wtDotRel(vec2 rx,vec2 ry,vec2 rz,vec3 ng) {
+    vec2 q0=wtTwoProd(rx.x,ng.x),q1=wtTwoProd(ry.x,ng.y),q2=wtTwoProd(rz.x,ng.z);
+    if (abs(q0.x)<abs(q2.x)) { vec2 t=q0; q0=q2; q2=t; }
+    if (abs(q1.x)<abs(q2.x)) { vec2 t=q1; q1=q2; q2=t; }
+    vec2 s=wtDfAdd(wtDfAdd(q0,q1),q2);
+    vec2 r0=wtTwoSum(rx.y*ng.x,ry.y*ng.y);
+    vec2 res=wtDfAdd(s,wtDfAdd(r0,vec2(rz.y*ng.z,0.)));
+    return res.x!=0. ? res.x : res.y;
 }
 float nextRayT(float t) {
     if (t<1.1754944e-38) return 1.1754944e-38;
     uint bits=floatBitsToUint(t);
     return bits>=0x7f7ffffeu ? 3.4028234e38 : uintBitsToFloat(bits+1u);
 }
-// Exact power-of-two row/column rescaling keeps all Veltkamp-Dekker products
-// in normal float32 range across every finite scale (2^-126..2^+127) with
-// zero mantissa rounding and no magnitude cutoffs.
+// Exact per-factor frexp-separated 2x2 determinant (a*b - c*d).
+// Each factor is decomposed independently into m in [0.5, 1) and exponent e, so
+// extreme exponent mixes (e.g. 2^-126 with 2^24) never underflow or flip sign.
 float wtDet2(float a,float b,float c,float d) {
-    float mac=max(abs(a),abs(c)),mbd=max(abs(b),abs(d));
-    if (mac==0. || mbd==0.) return 0.;
-    int eac=wtScaleExp(mac),ebd=wtScaleExp(mbd);
-    a=wtPow2(a,-eac); c=wtPow2(c,-eac);
-    b=wtPow2(b,-ebd); d=wtPow2(d,-ebd);
-    float mad=max(abs(a),abs(d)),mbc=max(abs(b),abs(c));
-    if (mad==0. || mbc==0.) return 0.;
-    int ead=wtScaleExp(mad),ebc=wtScaleExp(mbc);
-    a=wtPow2(a,-ead); d=wtPow2(d,-ead);
-    b=wtPow2(b,-ebc); c=wtPow2(c,-ebc);
-    vec2 p0=wtTwoProd(a,b),p1=wtTwoProd(c,d);
-    vec2 s=wtTwoSum(p0.x,-p1.x);
-    precise float lo=p0.y-p1.y;
-    precise float r=s.x+(s.y+lo);
-    if (r==0.) return 0.;
-    float scaled=wtPow2(r,eac+ebd+ead+ebc);
-    return scaled==0. ? copySign1(r)*1.1754944e-38 : scaled;
+    bool z1=(a==0. || b==0.),z2=(c==0. || d==0.);
+    if (z1 && z2) return 0.;
+    if (z1) {
+        int ec,ed;
+        float mc=wtFrexp(c,ec),md=wtFrexp(d,ed);
+        return -wtScaleSigned(mc*md,ec+ed);
+    }
+    if (z2) {
+        int ea,eb;
+        float ma=wtFrexp(a,ea),mb=wtFrexp(b,eb);
+        return wtScaleSigned(ma*mb,ea+eb);
+    }
+    int ea,eb,ec,ed;
+    float ma=wtFrexp(a,ea),mb=wtFrexp(b,eb),mc=wtFrexp(c,ec),md=wtFrexp(d,ed);
+    int e1=ea+eb,e2=ec+ed,de=e1-e2;
+    vec2 p1=wtTwoProd(ma,mb),p2=wtTwoProd(mc,md);
+    if (de>=3) {
+        precise float r=p1.x-(de<30 ? ldexp(p2.x,-de) : 0.);
+        return wtScaleSigned(r,e1);
+    }
+    if (de<=-3) {
+        precise float r=(de>-30 ? ldexp(p1.x,de) : 0.)-p2.x;
+        return wtScaleSigned(r,e2);
+    }
+    int em=max(e1,e2);
+    vec2 s1=ldexp(p1,ivec2(e1-em)),s2=ldexp(p2,ivec2(e2-em));
+    vec2 diff=wtDfAdd(s1,-s2);
+    float r=diff.x!=0. ? diff.x : diff.y;
+    return wtScaleSigned(r,em);
 }
 // Full double-float multiply including lo*lo (a.y*b.y) so O(eps^2) areas
 // like (1+2e)^2 - (1+4e) or (1+h)^2 - (1+2h) are preserved exactly.
@@ -161,36 +165,35 @@ vec2 wtDfMul(vec2 a,vec2 b) {
     precise float rem=h.y+(s1.y+(s2.y+s3.y));
     return wtTwoSum(h.x,rem);
 }
+vec2 wtSubExact(float a,float b,out int e) {
+    float m=max(abs(a),abs(b));
+    if (m==0. || isnan(m) || isinf(m)) { e=0; return vec2(0.); }
+    e=m>1.e30 ? 64 : (m<1.e-30 ? -64 : 0);
+    vec2 d=wtTwoSum(wtPow2(a,-e),wtPow2(-b,-e));
+    if (d.x==0.) { e=0; return vec2(0.); }
+    int ed=wtScaleExp(abs(d.x));
+    e+=ed;
+    return wtPow2V2(d,-ed);
+}
 bool wtCross2ZeroExact(float x0,float y0,float x1,float y1,float x2,float y2) {
-    float mx=max(abs(x0),max(abs(x1),abs(x2)));
-    float my=max(abs(y0),max(abs(y1),abs(y2)));
-    if (isnan(mx) || isinf(mx) || isnan(my) || isinf(my) || mx==0. || my==0.) return true;
-    int ex=wtScaleExp(mx),ey=wtScaleExp(my);
-    x0=wtPow2(x0,-ex); x1=wtPow2(x1,-ex); x2=wtPow2(x2,-ex);
-    y0=wtPow2(y0,-ey); y1=wtPow2(y1,-ey); y2=wtPow2(y2,-ey);
-    vec2 dx1=wtTwoSum(x1,-x0),dy1=wtTwoSum(y1,-y0);
-    vec2 dx2=wtTwoSum(x2,-x0),dy2=wtTwoSum(y2,-y0);
-    float m1=max(abs(dx1.x),abs(dy1.x)),m2=max(abs(dx2.x),abs(dy2.x));
-    if (m1==0. || m2==0.) return true;
-    int e1=wtScaleExp(m1),e2=wtScaleExp(m2);
-    dx1=wtPow2V2(dx1,-e1); dy1=wtPow2V2(dy1,-e1);
-    dx2=wtPow2V2(dx2,-e2); dy2=wtPow2V2(dy2,-e2);
-    float mdx=max(abs(dx1.x),abs(dx2.x)),mdy=max(abs(dy1.x),abs(dy2.x));
-    if (mdx==0. || mdy==0.) return true;
-    int edx=wtScaleExp(mdx),edy=wtScaleExp(mdy);
-    dx1=wtPow2V2(dx1,-edx); dx2=wtPow2V2(dx2,-edx);
-    dy1=wtPow2V2(dy1,-edy); dy2=wtPow2V2(dy2,-edy);
+    int edx1,edy1,edx2,edy2;
+    vec2 dx1=wtSubExact(x1,x0,edx1),dy1=wtSubExact(y1,y0,edy1);
+    vec2 dx2=wtSubExact(x2,x0,edx2),dy2=wtSubExact(y2,y0,edy2);
+    bool z1=(dx1.x==0. || dy2.x==0.),z2=(dy1.x==0. || dx2.x==0.);
+    if (z1 && z2) return true;
+    if (z1 || z2) return false;
+    int e1=edx1+edy2,e2=edy1+edx2;
+    if (abs(e1-e2)>=3) return false;
     vec2 p1=wtDfMul(dx1,dy2),p2=wtDfMul(dy1,dx2);
-    vec2 d=wtDfAdd(p1,-p2);
+    int em=max(e1,e2);
+    vec2 s1=wtPow2V2(p1,e1-em),s2=wtPow2V2(p2,e2-em);
+    vec2 d=wtDfAdd(s1,-s2);
     return d.x==0. && d.y==0.;
 }
 bool wtTriZeroExact(vec3 v0,vec3 v1,vec3 v2) {
     return wtCross2ZeroExact(v0.x,v0.y,v1.x,v1.y,v2.x,v2.y) &&
            wtCross2ZeroExact(v0.y,v0.z,v1.y,v1.z,v2.y,v2.z) &&
            wtCross2ZeroExact(v0.z,v0.x,v1.z,v1.x,v2.z,v2.x);
-}
-vec3 wtCross(vec3 a,vec3 b) {
-    return vec3(wtDet2(a.y,b.z,a.z,b.y),wtDet2(a.z,b.x,a.x,b.z),wtDet2(a.x,b.y,a.y,b.x));
 }
 vec2 wtProj(float vx,float vy,float vz,float sx,float sy) {
     precise float x=vx-sx*vz;
@@ -203,7 +206,7 @@ float wtSum3(float a,float b,float c) {
     return abc;
 }
 // Canonical endpoint order keeps shared edges strictly antisymmetric;
-// power-of-two rescaled Veltkamp-Dekker wtDet2 preserves exact sign even on O(eps^2) cancellation.
+// per-factor frexp wtDet2 preserves exact sign across any scale mix.
 float wtEdge(vec2 p,vec2 q) {
     if (all(equal(p,q))) return 0.;
     bool flip=(p.x>q.x) || (p.x==q.x && p.y>q.y);
@@ -212,10 +215,9 @@ float wtEdge(vec2 p,vec2 q) {
     return flip ? -e : e;
 }
 // Plane-equation hit distance from the two shortest edges anchored at their
-// shared vertex using exact Dekker product rows wtRowRel(basisM, ap, origin, rayO)
-// so product residuals (e.g. (1+2^-23)^2 - (1+2^-22) = 2^-46) and opposing
-// translations stay exact, and behind-origin (-1) is only returned when sign is
-// certified beyond rounding uncertainty.
+// shared vertex using exact 8-term Shewchuk rows wtRowRel(basisM, ap, origin, rayO)
+// and power-of-two scaled normal/relative dot product so residuals (e.g. 2^-75)
+// and opposing offsets stay exact; returns -1 only when behind-origin is certified.
 float triPlaneT(mat3 basisM,vec3 origin,vec3 rayO,vec3 d,vec3 p0,vec3 p1,vec3 p2,float fallback) {
     vec3 e0=basisM*(p1-p0),e1=basisM*(p2-p1),e2=basisM*(p0-p2);
     float me=max(peak(abs(e0)),max(peak(abs(e1)),peak(abs(e2))));
@@ -224,22 +226,41 @@ float triPlaneT(mat3 basisM,vec3 origin,vec3 rayO,vec3 d,vec3 p0,vec3 p1,vec3 p2
     vec3 s0=wtPow2V3(e0,-ee),s1=wtPow2V3(e1,-ee),s2=wtPow2V3(e2,-ee);
     float l0=dot(s0,s0),l1=dot(s1,s1),l2=dot(s2,s2);
     vec3 ng,ap;
-    if (l0>=l1 && l0>=l2) { ng=cross(e1,e2); ap=p2; }
-    else if (l1>=l2) { ng=cross(e2,e0); ap=p0; }
-    else { ng=cross(e0,e1); ap=p1; }
-    vec3 absRow;
-    vec2 rx=wtRowRel(basisM[0].x,basisM[1].x,basisM[2].x,ap,origin.x,rayO.x,absRow.x);
-    vec2 ry=wtRowRel(basisM[0].y,basisM[1].y,basisM[2].y,ap,origin.y,rayO.y,absRow.y);
-    vec2 rz=wtRowRel(basisM[0].z,basisM[1].z,basisM[2].z,ap,origin.z,rayO.z,absRow.z);
-    vec3 relHi=vec3(rx.x,ry.x,rz.x),relLo=vec3(rx.y,ry.y,rz.y);
-    float dn=dot(d,ng),num=dot(relHi,ng)+dot(relLo,ng);
-    if (abs(dn)>=1.e-30 && abs(dn)<1.e30 && abs(num)<1.e30) {
-        float errNum=4.e-7*dot(abs(relHi),abs(ng))+1.e-12*dot(absRow,abs(ng));
-        if ((num==0. && errNum==0.) || ((num<0.)!=(dn<0.) && abs(num)>errNum)) return -1.;
-        if (num==0. || (num<0.)!=(dn<0.)) return fallback;
-        return num/dn;
-    }
-    return fallback;
+    if (l0>=l1 && l0>=l2) { ng=cross(s1,s2); ap=p2; }
+    else if (l1>=l2) { ng=cross(s2,s0); ap=p0; }
+    else { ng=cross(s0,s1); ap=p1; }
+    float mng=peak(abs(ng));
+    if (!(mng>0.) || isinf(mng)) return fallback;
+    ng=wtPow2V3(ng,-wtScaleExp(mng));
+    float dn=dot(d,ng);
+    if (!(abs(dn)>=1.e-30 && abs(dn)<1.e30)) return fallback;
+    vec2 rx=wtRowRel(basisM[0].x,basisM[1].x,basisM[2].x,ap,origin.x,rayO.x);
+    vec2 ry=wtRowRel(basisM[0].y,basisM[1].y,basisM[2].y,ap,origin.y,rayO.y);
+    vec2 rz=wtRowRel(basisM[0].z,basisM[1].z,basisM[2].z,ap,origin.z,rayO.z);
+    float mrel=max(ng.x!=0. ? abs(rx.x) : 0.,
+                   max(ng.y!=0. ? abs(ry.x) : 0.,ng.z!=0. ? abs(rz.x) : 0.));
+    if (isnan(mrel) || isinf(mrel)) return fallback;
+    if (mrel==0.) return -1.;
+    int er=wtScaleExp(mrel);
+    vec2 srx=ng.x!=0. ? wtPow2V2(rx,-er) : vec2(0.);
+    vec2 sry=ng.y!=0. ? wtPow2V2(ry,-er) : vec2(0.);
+    vec2 srz=ng.z!=0. ? wtPow2V2(rz,-er) : vec2(0.);
+    float numS=wtDotRel(srx,sry,srz,ng);
+    if (isnan(numS) || isinf(numS)) return fallback;
+    float errNumS=4.e-7*dot(abs(vec3(srx.x,sry.x,srz.x)),abs(ng));
+    if ((numS==0. && errNumS==0.) || ((numS<0.)!=(dn<0.) && abs(numS)>errNumS)) return -1.;
+    if (numS==0. || (numS<0.)!=(dn<0.)) return fallback;
+    float t=wtPow2(numS/dn,er);
+    return (isnan(t) || isinf(t) || !(t>0.)) ? fallback : t;
+}
+// Fixed-function and Woop ray-query intersectors can report a small positive
+// t for a triangle at or behind the ray origin when the ray's dominant axis
+// runs along a wide, high-aspect-ratio triangle (e.g. a 200 x 0.12 strip).
+bool triHitBehind(uint id,uint tri,Ray r) {
+    uvec3 ix=corners(id,tri);
+    Pose mp=poseAt(objects[id],rayTime);
+    return triPlaneT(mp.basis,mp.origin,r.o,r.d,
+                     vertices[ix.x].a.xyz,vertices[ix.y].a.xyz,vertices[ix.z].a.xyz,1.)<0.;
 }
 bool slabHit(vec3 lo,vec3 hi,vec3 o,vec3 d,vec3 invD,float start,float tmax) {
     bvec3 z=lessThanEqual(abs(d),vec3(1.e-37));
@@ -273,7 +294,8 @@ bool movSeenOrMark(uint slot,inout uvec4 s0,inout uvec4 s1) {
     return false;
 }
 bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inout uint winTri,
-               uint skip,bool anyHit,inout bool skipped,out vec2 bestUv,out uint bestTri) {
+               uint skip,bool anyHit,inout float skipT,inout uint skipId,inout uint skipTri,
+               out vec2 bestUv,out uint bestTri) {
     bestUv=vec2(0); bestTri=none;
     uint cur=cam.tree[cam.top+2u*id];
     if (cur==none) return false;
@@ -300,7 +322,8 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
         uint list=indices[cur+3u];
         vec3 hi=vec3(uintBitsToFloat(indices[cur+4u]),uintBitsToFloat(indices[cur+5u]),uintBitsToFloat(indices[cur+6u]));
         uint esc=indices[cur+7u];
-        if (!slabHit(lo-oErr,hi+oErr,o,d,invD,start,bestT)) {
+        float limT=isSkip ? skipT : bestT;
+        if (!slabHit(lo-oErr,hi+oErr,o,d,invD,start,limT)) {
             cur=esc; continue;
         }
         if (list==none) { cur+=8u; continue; }
@@ -310,33 +333,14 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
             uint tri=indices[list+1u+j];
             uvec3 ix=corners(id,tri);
             vec3 v0=vertices[ix.x].a.xyz,v1=vertices[ix.y].a.xyz,v2=vertices[ix.z].a.xyz;
-            vec3 re0=v1-v0,re1=v2-v0;
-            if (all(equal(re0,vec3(0.))) || all(equal(re1,vec3(0.)))) continue;
-            // Fast-path non-degeneracy check; always defer uncertain cases to wtTriZeroExact.
             vec3 amax=max(abs(v0),max(abs(v1),abs(v2)));
-            if (any(isnan(amax)) || any(isinf(amax))) continue;
-            int ex=amax.x>0. ? wtScaleExp(amax.x) : 0;
-            int ey=amax.y>0. ? wtScaleExp(amax.y) : 0;
-            int ez=amax.z>0. ? wtScaleExp(amax.z) : 0;
-            vec3 v0s=vec3(wtPow2(v0.x,-ex),wtPow2(v0.y,-ey),wtPow2(v0.z,-ez));
-            vec3 v1s=vec3(wtPow2(v1.x,-ex),wtPow2(v1.y,-ey),wtPow2(v1.z,-ez));
-            vec3 v2s=vec3(wtPow2(v2.x,-ex),wtPow2(v2.y,-ey),wtPow2(v2.z,-ez));
-            vec3 e0=v1s-v0s,e1=v2s-v0s;
-            float me0=peak(abs(e0)),me1=peak(abs(e1));
-            bool nonDeg=false;
-            if (me0>0. && me1>0.) {
-                vec3 e0s=wtPow2V3(e0,-wtScaleExp(me0)),e1s=wtPow2V3(e1,-wtScaleExp(me1));
-                vec3 triN=wtCross(e0s,e1s);
-                nonDeg=!any(isnan(triN)) && !any(isinf(triN)) && dot(triN,triN)>1.e-9*dot(e0s,e0s)*dot(e1s,e1s);
-            }
-            if (!nonDeg && wtTriZeroExact(v0,v1,v2)) continue;
+            if (any(isnan(amax)) || any(isinf(amax)) || wtTriZeroExact(v0,v1,v2)) continue;
             vec3 va=v0-o,vb=v1-o,vc=v2-o;
             vec2 pa=wtProj(va[kx],va[ky],va[kz],sx,sy);
             vec2 pb=wtProj(vb[kx],vb[ky],vb[kz],sx,sy);
             vec2 pc=wtProj(vc[kx],vc[ky],vc[kz],sx,sy);
             // Host envelope (|v|<=2^24, |C| in [2^-20,2^20]) bounds |pa,pb,pc| <= 2^47,
-            // so wtEdge/wtDet2 rescales each edge pair independently without overflow
-            // and never zeros small signed offsets relative to a distant third vertex.
+            // and per-factor frexp wtDet2 preserves exact edge signs across any scale mix.
             float u0=wtEdge(pc,pb);
             float u1=wtEdge(pa,pc);
             float u2=wtEdge(pb,pa);
@@ -345,13 +349,20 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
             if (!(det!=0.) || isnan(det) || isinf(det)) continue;
             float tw=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
             float dist=triPlaneT(mp.basis,mp.origin,r.o,r.d,v0,v1,v2,tw);
-            if (isnan(dist) || isinf(dist) || !(dist>start && dist<=bestT)) continue;
-            if (!hitWins(dist,id,tri,bestT,winId,winTri)) continue;
+            if (isnan(dist) || isinf(dist) || !(dist>start)) continue;
+            if (isSkip) {
+                if (!(dist<=skipT) || !hitWins(dist,id,tri,skipT,skipId,skipTri)) continue;
+                float bu=u1/det,bv=u2/det;
+                if (isnan(bu) || isinf(bu) || isnan(bv) || isinf(bv)) continue;
+                if (!covered(id,tri,vec2(bu,bv),r)) continue;
+                skipT=dist; skipId=id; skipTri=tri;
+                continue;
+            }
+            if (!(dist<=bestT) || !hitWins(dist,id,tri,bestT,winId,winTri)) continue;
             float bu=u1/det,bv=u2/det;
             if (isnan(bu) || isinf(bu) || isnan(bv) || isinf(bv)) continue;
             vec2 uv=vec2(bu,bv);
             if (!covered(id,tri,uv,r)) continue;
-            if (isSkip) { skipped=true; return false; }
             bestT=dist; winId=id; winTri=tri;
             bestUv=uv; bestTri=tri; hitAny=true;
             if (anyHit) return true;
@@ -379,12 +390,12 @@ Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,ino
         rayQueryEXT query;
         // Unified exactStatic traversal: static BLASes carry NO_DUPLICATE_ANY_HIT,
         // moving AABBs are deduplicated via seen0/seen1 (<= 256 draws), behind-origin
-        // hits are rejected in-place via triPlaneT, and every candidate is arbitrated
-        // on exact world-space (t, id, tri) within (start, end].
+        // hits are rejected in-place via triPlaneT, skipped casters are tracked by
+        // closest (t, id, tri) and committed post-loop for callback-order invariance.
         rayQueryInitializeEXT(query,scene,gl_RayFlagsNoOpaqueEXT,mask,r.o,qStart,r.d,qEnd);
-        float bestT=end;
+        float bestT=end,skipT=end;
         vec2 bestUv=vec2(0);
-        uint bestId=none,bestTri=none;
+        uint bestId=none,bestTri=none,skipId=none,skipTri=none;
         uvec4 seen0=uvec4(0u),seen1=uvec4(0u);
         while (rayQueryProceedEXT(query)) {
             uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
@@ -392,7 +403,7 @@ Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,ino
                 uint slot=cam.tree[cam.top+2u*id+1u];
                 if (slot>=256u || movSeenOrMark(slot,seen0,seen1)) continue;
                 vec2 uv; uint tri;
-                if (movingHit(id,r,start,bestT,bestId,bestTri,skip,anyHit,skipped,uv,tri)) {
+                if (movingHit(id,r,start,bestT,bestId,bestTri,skip,anyHit,skipT,skipId,skipTri,uv,tri)) {
                     bestUv=uv;
                     if (anyHit) { rayQueryTerminateEXT(query); break; }
                 }
@@ -402,15 +413,20 @@ Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,ino
             vec2 uv=rayQueryGetIntersectionBarycentricsEXT(query,false);
             if (!covered(id,tri,uv,r)) continue;
             float exactT=staticTriT(id,tri,r,rayQueryGetIntersectionTEXT(query,false));
-            if (!(exactT>start && exactT<=bestT)) continue;
-            if (!hitWins(exactT,id,tri,bestT,bestId,bestTri)) continue;
-            if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
-                skipped=true;
+            if (!(exactT>start)) continue;
+            bool isSkip=skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip;
+            if (isSkip) {
+                if (exactT<=skipT && hitWins(exactT,id,tri,skipT,skipId,skipTri)) {
+                    skipT=exactT; skipId=id; skipTri=tri;
+                }
                 continue;
             }
+            if (!(exactT<=bestT) || !hitWins(exactT,id,tri,bestT,bestId,bestTri)) continue;
             bestT=exactT; bestUv=uv; bestId=id; bestTri=tri;
             if (anyHit) { rayQueryTerminateEXT(query); break; }
         }
+        if (skipId!=none && (bestId==none || hitWins(skipT,skipId,skipTri,bestT,bestId,bestTri)))
+            skipped=true;
         if (bestId==none) return Hit(end,vec2(0),none,none);
         return Hit(bestT,bestUv,bestId,bestTri);
     }

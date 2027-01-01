@@ -395,8 +395,9 @@ priv fn vk_moving_render_cases(dir: str, mode: str)
     s_nda.instance(p_nd, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(6.0, 6.0, 1.0), Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(0.0, 1.0, 0.0) })
     save_parity_case(dir, mode, "moving_near_deg_a", g_nd, s_nda, 4u32, 4u32)?
 
-    // Strictly interior ray for Counterexample B: exact barycentrics (w=0.5, u=0.25, v=0.25)
-    // where x = -0.75*h^2 and y = -0.5*h are exact binary powers of two in float32.
+    // Strictly interior ray for Counterexample B: exact barycentrics
+    // (0.5 + 0.75h, 0.25 - 0.75h, 0.25) with h = 2^-24, where x = -0.75*h^2
+    // and y = -0.5*h are exact binary powers of two in float32.
     let bx_nd: f32 = -0.75f32 * h24_nd * h24_nd
     let by_nd: f32 = -0.5f32 * h24_nd
     let s_ndb = Scene3D {}
