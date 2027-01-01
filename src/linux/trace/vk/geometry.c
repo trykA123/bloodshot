@@ -251,23 +251,37 @@ static bool segment_pose_safe(Pose p0,Pose p1) {
   double dmin=fabs(f)<fabs(end) ? fabs(f) : fabs(end);
   double r3=det3_seg_d(d[0],d[1],d[2]);
   double p=det3_seg_d(d[0],a[1],a[2])+det3_seg_d(a[0],d[1],a[2])+det3_seg_d(a[0],a[1],d[2]);
-  double q=end-f-r3-p;
-  double roots[2];
+  double q=det3_seg_d(a[0],d[1],d[2])+det3_seg_d(d[0],a[1],d[2])+det3_seg_d(d[0],d[1],a[2]);
+  // Solve p'(u) = a_q*u^2 + b_q*u + c_q = 0 via the cancellation-free Citardauq
+  // formula and always sample u = 0.5 directly with det3_seg_d on (1-u)*A + u*B.
+  double a_q=3.0*r3,b_q=2.0*q,c_q=p;
+  double roots[4];
   int nroots=0;
-  if (fabs(r3)>1.e-18) {
-    double disc=q*q-3.0*r3*p;
+  roots[nroots++]=0.5;
+  if (fabs(a_q)<=1.e-18*(fabs(b_q)+fabs(c_q))) {
+    if (b_q!=0.0) roots[nroots++]=-c_q/b_q;
+  } else {
+    double disc=b_q*b_q-4.0*a_q*c_q;
     if (disc>=0.0) {
-      double s=sqrt(disc);
-      roots[nroots++]=(-q-s)/(3.0*r3);
-      roots[nroots++]=(-q+s)/(3.0*r3);
+      double sq=sqrt(disc);
+      double t=-0.5*(b_q+copysign(sq,b_q));
+      if (t!=0.0) {
+        roots[nroots++]=t/a_q;
+        roots[nroots++]=c_q/t;
+      } else {
+        roots[nroots++]=0.0;
+      }
+    } else if (isfinite(disc)) {
+      roots[nroots++]=-b_q/(2.0*a_q);
     }
-  } else if (fabs(q)>1.e-18) {
-    roots[nroots++]=-p/(2.0*q);
   }
   for (int i=0;i<nroots;i++) {
     double u=roots[i];
     if (u>0.0 && u<1.0) {
-      double val=f+u*(p+u*(q+u*r3));
+      double w0=1.0-u,c[3][3];
+      for (int k=0;k<3;k++)
+        for (int r=0;r<3;r++) c[k][r]=w0*a[k][r]+u*b[k][r];
+      double val=det3_seg_d(c[0],c[1],c[2]);
       if (!isfinite(val) || val*f<=0.0) return false;
       if (fabs(val)<dmin) dmin=fabs(val);
     }

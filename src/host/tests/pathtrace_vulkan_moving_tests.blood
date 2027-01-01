@@ -395,15 +395,36 @@ priv fn vk_moving_render_cases(dir: str, mode: str)
     s_nda.instance(p_nd, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(6.0, 6.0, 1.0), Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(0.0, 1.0, 0.0) })
     save_parity_case(dir, mode, "moving_near_deg_a", g_nd, s_nda, 4u32, 4u32)?
 
-    let bx_nd: f32 = 0.5f32 * h24_nd
+    // Strictly interior ray for Counterexample B: exact barycentrics (w=0.5, u=0.25, v=0.25)
+    // where x = -0.75*h^2 and y = -0.5*h are exact binary powers of two in float32.
+    let bx_nd: f32 = -0.75f32 * h24_nd * h24_nd
+    let by_nd: f32 = -0.5f32 * h24_nd
     let s_ndb = Scene3D {}
     s_ndb.begin(
-        Camera3D { eye: v3(bx_nd, 0.0, 1.0), target: v3(bx_nd, 0.0, 0.0), focus_distance: 1.0, fov_y_deg: 1.0e-24f32 },
+        Camera3D { eye: v3(bx_nd, by_nd, 1.0), target: v3(bx_nd, by_nd, 0.0), focus_distance: 1.0, fov_y_deg: 1.0e-24f32 },
         Trace3D { sample_key: .Some(1217u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
     )
     s_ndb.moving_instance(ndb_id, Transform3D {}, Transform3D {}, Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(2.0, 0.0, 0.0) })
     s_ndb.instance(p_nd, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(6.0, 6.0, 1.0), Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(0.0, 1.0, 0.0) })
     save_parity_case(dir, mode, "moving_near_deg_b", g_nd, s_ndb, 4u32, 4u32)?
+
+    // 13. 2D horizontal tiling parity: total_tris = 32,256, vis_steps = 32, bounces = 1
+    // (queries = 54, limit = 77 < width = 128, >= 64) splits into 2D tiles and matches CPU.
+    let g_tile = Geometry3D {}
+    let tp_tile = g_tile.add(Mesh3D.panel())
+    let tb_tile = g_tile.add(Mesh3D.sphere(0.4, 3))
+    let s_tile = Scene3D {}
+    s_tile.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 30.0 },
+        Trace3D { sample_key: .Some(1222u64), spp: 2u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.1, 0.12, 0.16) },
+    )
+    for k in 0..2 {
+        let ox_k = (k.to_f32() - 0.5f32) * 0.5f32
+        s_tile.moving_instance(tb_tile, Transform3D.at(v3(ox_k, 0.0, 0.0)), Transform3D.at(v3(ox_k + 0.08f32, 0.0, 0.0)), Material3D { albedo: v3(0.7, 0.3, 0.2), roughness: 0.4 })
+    }
+    s_tile.instance(tp_tile, Transform3D.at(v3(0.0, 0.0, 1.2)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.95, 0.95, 0.95), ior: 1.5, transmission: 1.0, transparent_shadows: true })
+    s_tile.directional(tp_tile, v3(0.0, 0.0, -1.0), 0.5, v3(2.0, 2.0, 2.0))
+    save_parity_case(dir, mode, "moving_2d_tile", g_tile, s_tile, 128u32, 8u32)?
 }
 
 test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere match Linux CPU" {
@@ -452,7 +473,7 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
             "moving_tie_mov_wins", "moving_tie_stat_wins", "moving_tie_mov_mov",
             "moving_tie_3way_ssm", "moving_tie_3way_sms", "moving_tie_3way_mss",
             "moving_repack_f2", "moving_repack_f3",
-            "moving_near_deg_a", "moving_near_deg_b",
+            "moving_near_deg_a", "moving_near_deg_b", "moving_2d_tile",
         ] {
             let bits = parse_vulkan_variant(vk_log, name) ?? 0u32
             assert (bits & VK_MOVING_BIT) == VK_MOVING_BIT
@@ -524,6 +545,69 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
         let col_img = trace_size(g_col, s_col, 4u32, 4u32)?
         let col_mean = openpbr_mean(col_img)
         assert col_mean.x < 1.0e-5 && col_mean.y > 0.99
+
+        // 2^61-scaled collinear counterexample (Codex R5): power-of-two rescaling in
+        // wtTriZeroExact / wtDet2 must reject with 0 false hits (pure green sky).
+        let g_col61 = Geometry3D {}
+        let sc61: f32 = 137438953472.0f32 // 2^37 (= 2^-24 * 2^61)
+        let col61_mesh = Mesh3D {}
+        col61_mesh.vertex(v3(-11748846.0f32 * sc61, -15136287.0f32 * sc61, 0.0), cz, 0.0, 0.0)
+        col61_mesh.vertex(v3(1551388.0f32 * sc61, 1998686.0f32 * sc61, 0.0), cz, 0.5, 0.5)
+        col61_mesh.vertex(v3(11729666.0f32 * sc61, 15111577.0f32 * sc61, 0.0), cz, 1.0, 1.0)
+        col61_mesh.triangle(0, 1, 2)
+        let col61_id = g_col61.add(move col61_mesh)
+        let ox61: f32 = 350446.125f32 * sc61
+        let oy61: f32 = 451487.0f32 * sc61
+        let s_col61 = Scene3D {}
+        s_col61.begin(
+            Camera3D { eye: v3(ox61, oy61, 1.0), target: v3(ox61, oy61, 0.0), focus_distance: 1.0, fov_y_deg: 1.0e-24f32 },
+            Trace3D { sample_key: .Some(1220u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 1.0, 0.0) },
+        )
+        s_col61.moving_instance(col61_id, Transform3D {}, Transform3D {}, Material3D { albedo: v3(1.0, 0.0, 0.0), emission: v3(2.0, 0.0, 0.0) })
+        let col61_mean = openpbr_mean(trace_size(g_col61, s_col61, 4u32, 4u32)?)
+        assert col61_mean.x < 1.0e-5 && col61_mean.y > 0.99
+
+        // Large world translation Z = 2^20 (Codex R5): rayOrigin.z = 2^20 + 1, draw 0 RED at
+        // local z = 0.1 (t = 0.9) vs draw 1 BLUE at local z = 0.125 (t = 0.875). Ray-relative
+        // origin subtraction must preserve exact order (BLUE wins) for both static and moving draws.
+        let g_z20 = Geometry3D {}
+        let pz20_far = Mesh3D {}
+        pz20_far.vertex(v3(-2.0, -2.0, 0.1f32), cz, 0.0, 0.0)
+        pz20_far.vertex(v3(2.0, -2.0, 0.1f32), cz, 1.0, 0.0)
+        pz20_far.vertex(v3(2.0, 2.0, 0.1f32), cz, 1.0, 1.0)
+        pz20_far.vertex(v3(-2.0, 2.0, 0.1f32), cz, 0.0, 1.0)
+        pz20_far.triangle(0, 1, 2)
+        pz20_far.triangle(0, 2, 3)
+        let id_z20_far = g_z20.add(move pz20_far)
+        let pz20_near = Mesh3D {}
+        pz20_near.vertex(v3(-2.0, -2.0, 0.125f32), cz, 0.0, 0.0)
+        pz20_near.vertex(v3(2.0, -2.0, 0.125f32), cz, 1.0, 0.0)
+        pz20_near.vertex(v3(2.0, 2.0, 0.125f32), cz, 1.0, 1.0)
+        pz20_near.vertex(v3(-2.0, 2.0, 0.125f32), cz, 0.0, 1.0)
+        pz20_near.triangle(0, 1, 2)
+        pz20_near.triangle(0, 2, 3)
+        let id_z20_near = g_z20.add(move pz20_near)
+        let z20: f32 = 1048576.0f32
+        let s_z20_stat = Scene3D {}
+        s_z20_stat.begin(
+            Camera3D { eye: v3(0.0, 0.0, z20 + 1.0f32), target: v3(0.0, 0.0, z20), focus_distance: 1.0, fov_y_deg: 1.0e-12f32 },
+            Trace3D { sample_key: .Some(1221u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+        )
+        s_z20_stat.instance(id_z20_far, Transform3D.at(v3(0.0, 0.0, z20)), Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(1.0, 0.0, 0.0) })
+        s_z20_stat.instance(id_z20_near, Transform3D.at(v3(0.0, 0.0, z20)), Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(0.0, 0.0, 1.0) })
+        s_z20_stat.moving_instance(id_z20_far, Transform3D.at(v3(10.0, 0.0, z20)), Transform3D.at(v3(10.5, 0.0, z20)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
+        let z20_stat_mean = openpbr_mean(trace_size(g_z20, s_z20_stat, 4u32, 4u32)?)
+        assert z20_stat_mean.x < 1.0e-5 && z20_stat_mean.z > 0.99
+
+        let s_z20_mov = Scene3D {}
+        s_z20_mov.begin(
+            Camera3D { eye: v3(0.0, 0.0, z20 + 1.0f32), target: v3(0.0, 0.0, z20), focus_distance: 1.0, fov_y_deg: 1.0e-12f32 },
+            Trace3D { sample_key: .Some(1221u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+        )
+        s_z20_mov.moving_instance(id_z20_far, Transform3D.at(v3(-0.05, 0.0, z20)), Transform3D.at(v3(0.05, 0.0, z20)), Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(1.0, 0.0, 0.0) })
+        s_z20_mov.moving_instance(id_z20_near, Transform3D.at(v3(-0.05, 0.0, z20)), Transform3D.at(v3(0.05, 0.0, z20)), Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(0.0, 0.0, 1.0) })
+        let z20_mov_mean = openpbr_mean(trace_size(g_z20, s_z20_mov, 4u32, 4u32)?)
+        assert z20_mov_mean.x < 1.0e-5 && z20_mov_mean.z > 0.99
 
         // Valid near-degenerate moving triangles (Codex R4 Counterexamples A & B) must hit (red emission=2.0).
         let eps23: f32 = 1.0f32 / 8388608.0f32
@@ -682,8 +766,9 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
         }
         assert interior_rej
 
-        // Float32 determinant cancellation singularity at u=0.5 (Codex R4: double det=(u-0.5)^2+u*2^-23 > 0,
-        // yet float32 RNE makes both columns (1,1,0) -> det=0 in shader poseAt).
+        // Float32 determinant cancellation singularity at u=0.5 (Codex R4 & R5: adding
+        // close.y.z = 2^-30 and close.z.x = 2^-28 creates a tiny cubic r3 term that broke
+        // naive (-q + sqrt(disc))/(3*r3); Citardauq solver must reject BOTH cleanly).
         let scancel = Scene3D {}
         scancel.begin(rcam, rtr)
         scancel.moving_instance(
@@ -699,6 +784,24 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
             Error { kind: _, detail } => detail.contains("bounds exceed float32 range")
         }
         assert cancel_rej
+
+        let eps28: f32 = 1.0f32 / 268435456.0f32
+        let eps30: f32 = 1.0f32 / 1073741824.0f32
+        let scancel_r5 = Scene3D {}
+        scancel_r5.begin(rcam, rtr)
+        scancel_r5.moving_instance(
+            rb,
+            Transform3D { x: v3(1.0, 0.5, 0.0), y: v3(1.5, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), origin: v3(0.0, 0.0, 0.0) },
+            Transform3D { x: v3(1.0, 1.5, 0.0), y: v3(0.5, 1.0f32 + eps23, eps30), z: v3(eps28, 0.0, 1.0), origin: v3(0.0, 0.0, 0.0) },
+            Material3D {},
+        )
+        let cancel_r5_rej = try {
+            let _ = trace_size(gr, scancel_r5, 4u32, 4u32)?
+            false
+        } catch {
+            Error { kind: _, detail } => detail.contains("bounds exceed float32 range")
+        }
+        assert cancel_r5_rej
 
         // Moving-work TDR dispatch budget checks:
         // Mesh3D.sphere(0.4, 3) has n=64, 128 slices -> 16,128 triangles per draw.
@@ -718,12 +821,11 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
         }
         assert bud_ray_rej
 
-        // (2) Per-dispatch width budget with total_tris = 2 * 16,128 = 32,256 < 65,536 (passes per-ray cap!)
-        // and ClearShadow + light (queries_per_sample = 2 * 33 = 66):
-        // 66 * 32,256 = 2,128,896 tris/sample -> limit = 134,217,728 / 2,128,896 = 63 pixels.
-        // At width=32 (<= 63), dynamic row-shrinking succeeds; at width=96 (> 63), 1 row exceeds 128M -> fails closed!
+        // (2) Per-dispatch budget with total_tris = 2 * 16,128 = 32,256 < 65,536 (passes per-ray cap!)
+        // and ClearShadow + light + bounces = 2 (queries = 87, limit = 47 < min_tile 64):
+        // At width=32 (min_tile = 32 <= 47), succeeds; at width=96 (min_tile = 64 > 47), fails closed!
         let sbud_disp = Scene3D {}
-        sbud_disp.begin(rcam, Trace3D { sample_key: .Some(1299u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        sbud_disp.begin(rcam, Trace3D { sample_key: .Some(1299u64), spp: 1u32, bounces: 2u32, denoise_passes: 0u32 })
         for k in 0..2 {
             let ox_k = (k.to_f32() - 0.5f32) * 0.25f32
             sbud_disp.moving_instance(rb_med, Transform3D.at(v3(ox_k, 0.0, 0.0)), Transform3D.at(v3(ox_k + 0.05f32, 0.0, 0.0)), Material3D { albedo: v3(0.7, 0.3, 0.2), roughness: 0.4 })
@@ -739,6 +841,25 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
             Error { kind: _, detail } => detail.contains("exceeds dispatch budget")
         }
         assert bud_disp_rej
+
+        // (3) Priority dielectric with ior == 1 (Codex R5) MUST classify shadow walk as 32 steps
+        // (not 9): with total_tris = 32,256 and bounces = 2, vis_steps = 32 gives limit = 47 < 64
+        // (fails closed at width=96), whereas a buggy 9-step classification would give limit = 101!
+        let sbud_prio = Scene3D {}
+        sbud_prio.begin(rcam, Trace3D { sample_key: .Some(1299u64), spp: 1u32, bounces: 2u32, denoise_passes: 0u32 })
+        for k in 0..2 {
+            let ox_k = (k.to_f32() - 0.5f32) * 0.25f32
+            sbud_prio.moving_instance(rb_med, Transform3D.at(v3(ox_k, 0.0, 0.0)), Transform3D.at(v3(ox_k + 0.05f32, 0.0, 0.0)), Material3D { albedo: v3(0.7, 0.3, 0.2), roughness: 0.4 })
+        }
+        sbud_prio.instance(rp, Transform3D.at(v3(0.0, 0.0, 1.0)).scaled(2.0, 2.0, 1.0), Material3D { albedo: v3(0.95, 0.95, 0.95), ior: 1.0, transmission: 1.0, transparent_shadows: true, dielectric_priority: 1u8 })
+        sbud_prio.directional(rp, v3(0.0, 0.0, -1.0), 0.5, v3(2.0, 2.0, 2.0))
+        let bud_prio_rej = try {
+            let _ = trace_size(gr, sbud_prio, 96u32, 4u32)?
+            false
+        } catch {
+            Error { kind: _, detail } => detail.contains("exceeds dispatch budget")
+        }
+        assert bud_prio_rej
 
         // Confirm deforming shutter_mesh still fails closed on Vulkan.
         let gd = Geometry3D {}

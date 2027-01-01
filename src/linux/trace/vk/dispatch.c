@@ -68,58 +68,68 @@ static uint64_t moving_bvh_words(const World *w) {
   return words;
 }
 
-// Provable upper bound on traceRaySkipped queries per pixel sample from the
-// active shader loops in integrate.glsl, query.glsl, pane.glsl, subsurface.glsl,
-// surface.glsl, and path.comp.
+// Provable upper bound on traceRayOnce invocations per pixel sample for the
+// hasMoving path (where traceRaySkipped executes exactly 1 traceRayOnce call),
+// covering every loop in integrate.glsl, query.glsl, pane.glsl, light.glsl,
+// subsurface.glsl, surface.glsl, and path.comp.
 static uint64_t queries_per_sample(const World *w,unsigned depth,unsigned bits) {
   bool has_sources=w->light_count>0u || w->dome!=NULL;
-  uint64_t vis_steps=0;
-  if (has_sources) {
-    if (!(bits&ClearShadow)) {
-      vis_steps=1;
-    } else {
-      // Every transparent-shadow caster that is NOT thin-walled glass capped by
-      // `++transHits > 8` can continue visibilityFrom up to 32 iterations.
-      bool uncapped_clear=(bits&PaneOn)!=0u;
-      if (!uncapped_clear) {
-        for (unsigned j=0;j<w->count;j++) {
-          const Material *m=&w->objects[j].m;
-          int kind=(int)m->finish.w;
-          if (kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL) { uncapped_clear=true; break; }
-          if (m->medium.w>1.f) {
-            bool thin_ts=kind==BS_DRAW_INSTANCE && (((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) &&
-                         m->media.w>0.f && m->lamp.w>0.f;
-            if (!thin_ts) { uncapped_clear=true; break; }
-          }
-        }
-      }
-      vis_steps=uncapped_clear ? 32u : 9u;
-    }
-  }
+  bool has_panes=(bits&PaneOn)!=0u && w->panes!=0u;
+  bool has_diel=false,has_skin=false,uncapped_clear=(bits&(PaneOn|PrioOn))!=0u;
   uint64_t pane_dust=0;
-  if (bits&PaneOn) {
-    for (unsigned j=0;j<w->count;j++) {
-      const Material *m=&w->objects[j].m;
-      if (m->finish.w==BS_DRAW_PANE && m->lamp.x>0.f) { pane_dust=w->light_count; break; }
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    const Material *m=&o->m;
+    int kind=(int)m->finish.w;
+    bool prio_diel=kind==BS_DRAW_INSTANCE && o->ext && o->ext->dielectric_priority>0u;
+    if (kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL || prio_diel) uncapped_clear=true;
+    if (m->medium.w>1.f || (prio_diel && m->medium.w==1.f && m->media.w==0.f)) {
+      has_diel=true;
+      if (m->medium.w>1.f) {
+        bool thin_ts=kind==BS_DRAW_INSTANCE && (((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) &&
+                     m->media.w>0.f && m->lamp.w>0.f;
+        if (!thin_ts) uncapped_clear=true;
+      }
+    }
+    if (kind==BS_DRAW_PANE && m->lamp.x>0.f) pane_dust=w->light_count;
+    if (m->close_z.w>0.f || peak(m->media.xyz)>0.f) has_skin=true;
+  }
+  uint64_t vis_steps=has_sources ? (!(bits&ClearShadow) ? 1u : (uncapped_clear ? 32u : 9u)) : 0u;
+  uint64_t walk_d0=has_panes ? 32u*(3u+pane_dust*vis_steps) : 0u;
+  uint64_t walk_dn=has_panes ? 32u : 0u;
+  bool glass_active=(bits&GlassOn)!=0u && has_diel;
+  uint64_t glint_d0=glass_active ? (1u+((has_panes && w->c[BS_CAM_SPLIT_GLASS]>0.f) ? walk_dn : 0u)) : 0u;
+  uint64_t glint_dn=glass_active ? 1u : 0u;
+  uint64_t fiber_q=(bits&FiberOn) ? (has_sources ? 2u : 1u) : 0u;
+  uint64_t skin_q=((bits&SkinOn) && has_skin) ? 512u : 0u;
+  uint64_t contact_q=w->contact_range>0.f ? 1u : 0u;
+  uint64_t max_thin=glass_active ? 16u : 0u;
+  uint64_t total=1u+walk_d0;
+  if (depth>0u) {
+    uint64_t ng_dn=vis_steps+fiber_q+skin_q;
+    uint64_t step_dn=1u+walk_dn+(ng_dn>glint_dn ? ng_dn : glint_dn);
+    uint64_t ng_d0=ng_dn+contact_q;
+    uint64_t step_d0=1u+walk_d0+(ng_d0>glint_d0 ? ng_d0 : glint_d0);
+    uint64_t term_dn=1u+walk_dn;
+    // Branch 0 with a non-thin depth 0 step vs a thinCross++ depth 0 step.
+    uint64_t thin_extra=max_thin*(1u+walk_dn)+(max_thin ? 3u*glint_dn : 0u);
+    total=step_d0+(uint64_t)(depth-1u)*step_dn+thin_extra+term_dn;
+    if (max_thin>0u) {
+      uint64_t d0_thin=(1u+walk_d0+glint_d0)+(uint64_t)depth*step_dn+
+                       (max_thin-1u)*(1u+walk_dn)+3u*glint_dn+term_dn;
+      if (d0_thin>total) total=d0_thin;
+    }
+    // Thin-glass split at depth 0 requires depth >= 2, always increments thinCross
+    // to 1 on branch 0 (leaving 15), and spawns branch 1 with depth-1 steps + 16 thinCross.
+    if (glass_active && w->c[BS_CAM_SPLIT_GLASS]>0.f && depth>=2u) {
+      uint64_t b0=(uint64_t)depth*step_dn+(max_thin-1u)*(1u+walk_dn)+3u*glint_dn+term_dn;
+      uint64_t b1=(uint64_t)(depth-1u)*step_dn+max_thin*(1u+walk_dn)+3u*glint_dn+term_dn;
+      uint64_t split_total=(1u+walk_d0+glint_d0)+b0+b1;
+      if (split_total>total) total=split_total;
     }
   }
-  // Per-bounce queries: 1 main ray + max(direct shadow walk, glass glint) +
-  // optional fiberExit / walkPanes (+ paneDust) / applySubsurface.
-  uint64_t step_direct=1u+vis_steps;
-  uint64_t step_glass=(bits&GlassOn) ? 2u : 1u;
-  uint64_t per_step=step_direct>step_glass ? step_direct : step_glass;
-  if (bits&FiberOn) per_step+=1u;
-  if (bits&PaneOn) per_step+=32u+32u*pane_dust*vis_steps;
-  if (bits&SkinOn) per_step+=512u;
-  uint64_t total=((uint64_t)depth+1u)*per_step;
-  if ((bits&GlassOn) && w->c[BS_CAM_SPLIT_GLASS]>0.f && depth>0u) {
-    // Glass split at depth 0 skips direct() on step 0 and runs 2 branches of `depth` steps.
-    uint64_t step0=step_glass+((bits&PaneOn) ? 32u+32u*pane_dust*vis_steps : 0u);
-    uint64_t split_total=step0+2ull*(uint64_t)depth*per_step;
-    if (split_total>total) total=split_total;
-  }
-  if (w->contact_range>0.f) total+=1u;
-  if (w->c[BS_CAM_ADAPTIVE_ERROR]>0.f || w->c[BS_CAM_OPAQUE_SPP]>0.f) total+=2u;
+  unsigned cap=(unsigned)w->c[BS_CAM_OPAQUE_SPP];
+  if ((bits&GlassOn) && cap>0u && cap<max_samples(w)) total+=w->pilots;
   return total;
 }
 
@@ -127,7 +137,7 @@ static uint64_t queries_per_sample(const World *w,unsigned depth,unsigned bits) 
 // overlapping or high-leaf moving draws cannot trigger a GPU TDR timeout.
 // Cap both per-ray linear leaf/mesh work and per-dispatch worst-case triangle
 // tests (<= 128M) and total node+triangle ops (<= 256M) using the provable
-// shader query bound, failing closed when even 1-row, 1-spp exceeds budget.
+// shader query bound, failing closed when even a minimum 2D tile exceeds budget.
 static const char *moving_work_budget(const World *w,unsigned width,unsigned depth,unsigned bits,unsigned *paths_out) {
   static const uint64_t MaxDispTris=134217728ull,MaxDispOps=268435456ull;
   unsigned nmeshes=w->bank->ns/4u;
@@ -170,7 +180,8 @@ static const char *moving_work_budget(const World *w,unsigned width,unsigned dep
     uint64_t by_ops=MaxDispOps/(queries*total_ops);
     if (by_ops<limit) limit=by_ops;
   }
-  if (limit<(uint64_t)width)
+  uint64_t min_tile=width<64u ? (uint64_t)width : 64ull;
+  if (limit<min_tile)
     return "Vulkan moving instance complexity exceeds dispatch budget";
   if (paths_out) *paths_out=(unsigned)limit;
   return NULL;
@@ -492,38 +503,50 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   unsigned paths=1048576u/(depth+1u);
   if (bits&MovingOn) BS_CHECK(moving_work_budget(e->world,e->width,depth,bits,&paths));
   if (!paths) paths=1u;
-  unsigned batch=paths/e->width;
-  if (!batch) batch=1;
-  if (batch>8) batch=8;
-  if (batch>samples) batch=samples;
-  unsigned rows=paths/(batch*e->width);
-  if (!rows) rows=1;
-  if (rows>65535*8) rows=65535*8;
-  if (rows>8) rows&=~7u;
+  unsigned cols=e->width,rows=1u,batch=1u;
+  if (paths>=e->width) {
+    batch=paths/e->width;
+    if (batch>8u) batch=8u;
+    if (batch>samples) batch=samples;
+    rows=paths/(batch*e->width);
+    if (!rows) rows=1u;
+    if (rows>65535u*8u) rows=65535u*8u;
+    if (rows>8u) rows&=~7u;
+  } else {
+    rows=(e->height>=8u && paths>=64u) ? 8u : (e->height<paths ? e->height : paths);
+    if (!rows) rows=1u;
+    cols=paths/rows;
+    if (cols>8u) cols&=~7u;
+    if (!cols) cols=1u;
+    if (cols>e->width) cols=e->width;
+  }
   unsigned submitted=0;
   for (unsigned y=0;y<e->height;y+=rows) {
     unsigned h=rows<e->height-y ? rows : e->height-y;
-    for (unsigned j=0;j<samples;j+=batch) {
-      Tile t={y,h,j,j+batch<samples ? j+batch : samples};
-      BS_CHECK(bs_vk_begin(v));
-      if (j) bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_COMPUTE,
-                           VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
-      v->fn.CmdBindPipeline(v->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,p);
-      v->fn.CmdBindDescriptorSets(v->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,v->layout,0,1,&v->set,0,NULL);
-      v->fn.CmdPushConstants(v->cmd,v->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof t,&t);
-      v->fn.CmdDispatch(v->cmd,(e->width+7)/8,(h+7)/8,1);
-      if (y+h==e->height && t.end==samples) {
-        if (gpu_denoise) {
-          vk_denoise_record(v,dn,e,denoise_passes,samples,need_host_raw,raw_bytes);
-        } else {
-          bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_TRANSFER,VK_ACCESS_TRANSFER_READ_BIT);
-          VkBufferCopy copy={0,0,raw_bytes};
-          v->fn.CmdCopyBuffer(v->cmd,v->pixels.handle,v->read.handle,1,&copy);
-          bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+    for (unsigned x=0;x<e->width;x+=cols) {
+      unsigned cw=cols<e->width-x ? cols : e->width-x;
+      for (unsigned j=0;j<samples;j+=batch) {
+        Tile t={x,cw,y,h,j,j+batch<samples ? j+batch : samples};
+        BS_CHECK(bs_vk_begin(v));
+        if (j) bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_COMPUTE,
+                             VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+        v->fn.CmdBindPipeline(v->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,p);
+        v->fn.CmdBindDescriptorSets(v->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,v->layout,0,1,&v->set,0,NULL);
+        v->fn.CmdPushConstants(v->cmd,v->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof t,&t);
+        v->fn.CmdDispatch(v->cmd,(cw+7)/8,(h+7)/8,1);
+        if (y+h==e->height && x+cw==e->width && t.end==samples) {
+          if (gpu_denoise) {
+            vk_denoise_record(v,dn,e,denoise_passes,samples,need_host_raw,raw_bytes);
+          } else {
+            bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_TRANSFER,VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferCopy copy={0,0,raw_bytes};
+            v->fn.CmdCopyBuffer(v->cmd,v->pixels.handle,v->read.handle,1,&copy);
+            bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+          }
         }
+        BS_CHECK(bs_vk_submit(v));
+        submitted++;
       }
-      BS_CHECK(bs_vk_submit(v));
-      submitted++;
     }
   }
   VkFence active[Ring];

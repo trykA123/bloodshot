@@ -72,7 +72,7 @@ layout(std430,binding=6) buffer OutputPixels { Pixel pixels[]; };
 layout(std430,binding=7) readonly buffer Backdrop { vec4 aux[]; };
 layout(binding=8) uniform accelerationStructureEXT scene;
 layout(binding=9) uniform sampler2D atlas;
-layout(push_constant) uniform Tile { uint origin,rows,first,end; } tile;
+layout(push_constant) uniform Tile { uint x0,cols,origin,rows,first,end; } tile;
 
 const uint none=0xffffffffu,paneImage=0xfffffffdu;
 // Per-sample light-group accumulator (mirrors PtLightGroups / pt_light_group in

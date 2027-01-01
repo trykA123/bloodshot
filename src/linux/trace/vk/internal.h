@@ -34,8 +34,8 @@ typedef struct {
 #undef DECLARE
 } Api;
 
-typedef struct { uint32_t origin,rows,first,end; } Tile;
-static_assert(sizeof(Tile)==16);
+typedef struct { uint32_t x0,cols,origin,rows,first,end; } Tile;
+static_assert(sizeof(Tile)==24);
 
 enum : unsigned { Ring=8, Variants=8, BS_MAP_PLANES=16,
        MapsOn=1, GlossOn=2, GlassOn=4, CoatOn=8, SunOn=16, AlphaOn=32,

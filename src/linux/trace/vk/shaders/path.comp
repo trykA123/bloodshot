@@ -72,7 +72,8 @@ uint budget(Lens lens0,vec2 p) {
 layout(local_size_x=8,local_size_y=8) in;
 void main() {
     uvec2 p=gl_GlobalInvocationID.xy;
-    if (p.x>=cam.size.x || p.y>=tile.rows) return;
+    if (p.x>=tile.cols || p.y>=tile.rows) return;
+    p.x+=tile.x0;
     p.y+=tile.origin;
     uint i=p.y*cam.size.x+p.x;
     uint plane=cam.size.x*cam.size.y;
