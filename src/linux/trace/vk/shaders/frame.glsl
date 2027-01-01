@@ -151,17 +151,12 @@ float wtPow2(float x,int e) {
     int e2=clamp(e,-100,100);
     return ldexp(ldexp(ldexp(x,e1),e2),clamp(e-e2,-100,100));
 }
-float wtScaleSigned(float r,int e) {
-    if (r==0.) return 0.;
-    if (e>130) return copySign1(r)*3.4028234e38;
-    if (e<-160) return copySign1(r)*1.1754944e-38;
-    float s=wtPow2(r,e);
-    if (s==0.) return copySign1(r)*1.1754944e-38;
-    return isinf(s) ? copySign1(r)*3.4028234e38 : s;
-}
-vec2 wtPow2V2(vec2 v,int e) {
-    int e1=clamp(e,-100,100);
-    return ldexp(ldexp(v,ivec2(e1)),ivec2(e-e1));
+struct WtVal { float m; int e; };
+WtVal wtNorm(float x) {
+    if (x==0.) return WtVal(0.,0);
+    int e;
+    float m=wtFrexp(x,e);
+    return WtVal(m,e);
 }
 vec3 wtPow2V3(vec3 v,int e) {
     int e1=clamp(e,-100,100);

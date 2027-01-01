@@ -426,6 +426,20 @@ priv fn vk_moving_render_cases(dir: str, mode: str)
     s_tile.instance(tp_tile, Transform3D.at(v3(0.0, 0.0, 1.2)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.95, 0.95, 0.95), ior: 1.5, transmission: 1.0, transparent_shadows: true })
     s_tile.directional(tp_tile, v3(0.0, 0.0, -1.0), 0.5, v3(2.0, 2.0, 2.0))
     save_parity_case(dir, mode, "moving_2d_tile", g_tile, s_tile, 128u32, 8u32)?
+
+    // 14. Shadow continuation surface-offset parity with BSDF ray (Codex R9 New #4):
+    // z = -16 receiver, z = 0 flat thin slab, z = 2^-15 ignored opaque caster, z = +16 light.
+    let s_slab_off = Scene3D {}
+    s_slab_off.begin(
+        Camera3D { eye: v3(0.0, 0.0, -14.0), target: v3(0.0, 0.0, -16.0), focus_distance: 2.0, fov_y_deg: 20.0 },
+        Trace3D { sample_key: .Some(1236u64), spp: 32u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+    )
+    s_slab_off.instance(panel, Transform3D.at(v3(0.0, 0.0, -16.0)).scaled(16.0, 16.0, 1.0), Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.35 })
+    s_slab_off.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(64.0, 64.0, 1.0), Material3D { albedo: v3(1.0, 1.0, 1.0), ior: 1.45, thin_thickness: 0.002, transmission: 1.0, transparent_shadows: true })
+    s_slab_off.instance(panel, Transform3D.at(v3(0.0, 0.0, 1.0f32 / 32768.0f32)).scaled(64.0, 64.0, 1.0), Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, camera_visible: false, shadow_group: 7u8 })
+    s_slab_off.moving_instance(panel, Transform3D.at(v3(80.0, 0.0, 0.0)), Transform3D.at(v3(80.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
+    s_slab_off.push_area_light(panel, AreaLight { position: v3(0.0, 0.0, 16.0), target: v3(0.0, 0.0, -16.0), width: 14.0, height: 14.0, flux: v3(4000.0, 4000.0, 4000.0), ignore: 7u8 })
+    save_parity_case(dir, mode, "moving_shadow_slab_offset", g, s_slab_off, 4u32, 4u32)?
 }
 
 test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere match Linux CPU" {
@@ -473,6 +487,7 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
             "moving_exact_end_hit", "moving_exact_end_miss",
             "moving_static_exact_end_hit", "moving_static_exact_end_miss",
             "moving_repack_f2", "moving_repack_f3", "moving_2d_tile",
+            "moving_shadow_slab_offset",
         ] {
             let bits = parse_vulkan_variant(vk_log, name) ?? 0u32
             assert (bits & VK_MOVING_BIT) == VK_MOVING_BIT

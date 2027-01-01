@@ -204,6 +204,11 @@ static const char *bank(Vulkan *v,const World *w,uint64_t owner) {
   return NULL;
 }
 
+static inline bool no_subnormal_f32(float x) {
+  float ax=fabsf(x);
+  return isfinite(ax) && (ax==0.f || ax>=FLT_MIN);
+}
+
 static double det3_seg_d(const double x[3],const double y[3],const double z[3]) {
   return x[0]*(y[1]*z[2]-y[2]*z[1])+x[1]*(y[2]*z[0]-y[0]*z[2])+x[2]*(y[0]*z[1]-y[1]*z[0]);
 }
@@ -221,9 +226,11 @@ static bool segment_pose_safe(Pose p0,Pose p1) {
   double a[3][3],b[3][3],d[3][3],m[3][3],col_max[3]={0.0,0.0,0.0};
   const V c0[3]={p0.b.x,p0.b.y,p0.b.z},c1[3]={p1.b.x,p1.b.y,p1.b.z};
   for (int k=0;k<3;k++) {
+    if (!no_subnormal_f32(p0.o[k]) || !no_subnormal_f32(p1.o[k])) return false;
     double o0=p0.o[k],o1=p1.o[k],od=o1-o0;
     if (!isfinite(od) || fabs(o0)>SafeOrig || fabs(o1)>SafeOrig || fabs(od)>2.0*SafeOrig) return false;
     for (int r=0;r<3;r++) {
+      if (!no_subnormal_f32(c0[k][r]) || !no_subnormal_f32(c1[k][r])) return false;
       a[k][r]=c0[k][r]; b[k][r]=c1[k][r]; d[k][r]=b[k][r]-a[k][r];
       double mx=fabs(a[k][r])>fabs(b[k][r]) ? fabs(a[k][r]) : fabs(b[k][r]);
       if (!isfinite(d[k][r]) || mx>SafeCol) return false;
@@ -310,6 +317,12 @@ static bool col_dot_safe(Axes b) {
 
 bool bs_vk_moving_pose_safe(const Object *o) {
   if (!finite3(o->open.o) || !finite3(o->close.o) || !finite3(o->close.o-o->open.o)) return false;
+  for (int k=0;k<3;k++) {
+    if (!no_subnormal_f32(o->open.o[k]) || !no_subnormal_f32(o->close.o[k])) return false;
+    if (!no_subnormal_f32(o->open.b.x[k]) || !no_subnormal_f32(o->open.b.y[k]) || !no_subnormal_f32(o->open.b.z[k]) ||
+        !no_subnormal_f32(o->close.b.x[k]) || !no_subnormal_f32(o->close.b.y[k]) || !no_subnormal_f32(o->close.b.z[k]))
+      return false;
+  }
   if (o->m.finish.w==BS_DRAW_MIST)
     return finite3(o->dual.x) && finite3(o->dual.y) && finite3(o->dual.z);
   if (o->m.close_origin.w==BS_MOTION_SRT) {
@@ -335,14 +348,18 @@ bool bs_vk_moving_pose_safe(const Object *o) {
 
 bool bs_vk_moving_mesh_safe(const World *w) {
   // Keep every vertex coordinate, camera eye, and static pose in the safe
-  // envelope (|v| <= 2^24, |eye| <= 2^24) so sheared Woop projections stay
-  // <= 2^47 and wtDet2 / wtTwoProd can never overflow float32 without
-  // needing per-axis pre-scaling that could zero small signed offsets.
+  // normal float32 envelope (no subnormals < FLT_MIN, |v|,|eye| <= 2^24,
+  // |static_col| <= 2^20) so GPU input loads never suffer FTZ and WtVal
+  // arithmetic stays exact across all exponent ranges.
   static const float SafeCoord=16777216.0f,SafeStatCol=1048576.0f;
+  if (!no_subnormal_f32(w->c[BS_CAM_TAN_HALF_FOV])) return false;
   for (int k=0;k<3;k++) {
-    if (!isfinite(w->c[k]) || fabsf(w->c[k])>SafeCoord) return false;
+    if (!no_subnormal_f32(w->c[k]) || fabsf(w->c[k])>SafeCoord) return false;
+    if (!no_subnormal_f32(w->c[BS_CAM_TARGET_X+k]) || fabsf(w->c[BS_CAM_TARGET_X+k])>SafeCoord) return false;
     if (w->c[BS_CAM_CLOSE_TAN_HALF_FOV]!=0.f &&
-        (!isfinite(w->c[BS_CAM_CLOSE_EYE_X+k]) || fabsf(w->c[BS_CAM_CLOSE_EYE_X+k])>SafeCoord))
+        (!no_subnormal_f32(w->c[BS_CAM_CLOSE_TAN_HALF_FOV]) ||
+         !no_subnormal_f32(w->c[BS_CAM_CLOSE_EYE_X+k]) || fabsf(w->c[BS_CAM_CLOSE_EYE_X+k])>SafeCoord ||
+         !no_subnormal_f32(w->c[BS_CAM_CLOSE_TARGET_X+k]) || fabsf(w->c[BS_CAM_CLOSE_TARGET_X+k])>SafeCoord))
       return false;
   }
   unsigned nmeshes=w->bank->ns/4u;
@@ -355,9 +372,9 @@ bool bs_vk_moving_mesh_safe(const World *w) {
     if (!bs_vk_obj_moving(o)) {
       const V cols[3]={o->open.b.x,o->open.b.y,o->open.b.z};
       for (int k=0;k<3;k++) {
-        if (!isfinite(o->open.o[k]) || fabsf(o->open.o[k])>SafeCoord) { free(checked); return false; }
+        if (!no_subnormal_f32(o->open.o[k]) || fabsf(o->open.o[k])>SafeCoord) { free(checked); return false; }
         for (int r=0;r<3;r++)
-          if (!isfinite(cols[k][r]) || fabsf(cols[k][r])>SafeStatCol) { free(checked); return false; }
+          if (!no_subnormal_f32(cols[k][r]) || fabsf(cols[k][r])>SafeStatCol) { free(checked); return false; }
       }
     }
     if (checked[o->mesh]) continue;
@@ -366,7 +383,8 @@ bool bs_vk_moving_mesh_safe(const World *w) {
     uint32_t nv=sp.count&CountMask;
     for (uint32_t k=0;k<nv;k++) {
       V v=load3(w->bank->vertices+8ull*(sp.start+k));
-      if (!finite3(v) || fabsf(v.x)>SafeCoord || fabsf(v.y)>SafeCoord || fabsf(v.z)>SafeCoord) {
+      if (!no_subnormal_f32(v.x) || !no_subnormal_f32(v.y) || !no_subnormal_f32(v.z) ||
+          fabsf(v.x)>SafeCoord || fabsf(v.y)>SafeCoord || fabsf(v.z)>SafeCoord) {
         free(checked);
         return false;
       }

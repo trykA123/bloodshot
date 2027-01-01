@@ -369,8 +369,114 @@ test "bloodshot: Vulkan moving numerical edge cases (collinear, huge aspect, Dek
         s_ord_b.instance(p_col, Transform3D.at(v3(0.0, 0.0, 1.0)).scaled(4.0, 4.0, 1.0), thin_mat)
         s_ord_b.moving_instance(p_col, Transform3D.at(v3(10.0, 0.0, 0.0)), Transform3D.at(v3(10.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
         s_ord_b.push_area_light(p_col, AreaLight { position: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), width: 1.0, height: 1.0, flux: v3(24.0, 24.0, 24.0), ignore: 7u8 })
+        let s_ord_none = Scene3D {}
+        s_ord_none.begin(
+            Camera3D { eye: v3(0.0, 0.0, 0.5), target: v3(0.0, 0.0, 0.0), focus_distance: 0.5, fov_y_deg: 20.0 },
+            Trace3D { sample_key: .Some(1232u64), spp: 8u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+        )
+        s_ord_none.instance(p_col, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.6 })
+        s_ord_none.instance(p_col, Transform3D.at(v3(0.0, 0.0, 1.0)).scaled(4.0, 4.0, 1.0), thin_mat)
+        s_ord_none.moving_instance(p_col, Transform3D.at(v3(10.0, 0.0, 0.0)), Transform3D.at(v3(10.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
+        s_ord_none.push_area_light(p_col, AreaLight { position: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), width: 1.0, height: 1.0, flux: v3(24.0, 24.0, 24.0), ignore: 7u8 })
+        let ord_none = trace_size(g_col, s_ord_none, 8u32, 8u32)?
         let ord_b = trace_size(g_col, s_ord_b, 8u32, 8u32)?
-        assert openpbr_mean(ord_a).x > 0.05 && max_rgb_delta(ord_a, ord_b) == 0.0f32
+        assert openpbr_mean(ord_a).x > 0.05 && max_rgb_delta(ord_a, ord_b) == 0.0f32 && max_rgb_delta(ord_a, ord_none) == 0.0f32
+
+        // 12. WtVal plane distance without underflow (Codex R9 New #1):
+        // s = 1 + 2^-23, k = 2^-100, L = 2^24, basis (0,0,s),(1,0,k),(0,1,-k), origin (0,0,-1-2^-22),
+        // tri (s,L,L),(s,-L,0),(s,0,-L), +Z ray from (2^-26,0,2^-46) -> hits at exact t = 2^-126 (RED).
+        let k100: f32 = 7.888609052210118e-31f32 // 2^-100
+        let rx_m26: f32 = 1.0f32 / 67108864.0f32 // 2^-26
+        let m_r9_n1 = Mesh3D {}
+        m_r9_n1.vertex(v3(s_p13, x24, x24), v3(-1.0, 0.0, 0.0), 0.0, 0.0)
+        m_r9_n1.vertex(v3(s_p13, -x24, 0.0), v3(-1.0, 0.0, 0.0), 1.0, 0.0)
+        m_r9_n1.vertex(v3(s_p13, 0.0, -x24), v3(-1.0, 0.0, 0.0), 0.0, 1.0)
+        m_r9_n1.triangle(0, 1, 2)
+        let id_r9_n1 = g_r8.add(move m_r9_n1)
+        let r9_n1_xf = Transform3D {
+            x: v3(0.0, 0.0, s_p13), y: v3(1.0, 0.0, k100), z: v3(0.0, 1.0, -k100),
+            origin: v3(0.0, 0.0, trans_p13),
+        }
+        let s_r9_n1 = Scene3D {}
+        s_r9_n1.begin(
+            Camera3D { eye: v3(rx_m26, 0.0, rz_m46), target: v3(rx_m26, 0.0, 1.0), focus_distance: 1.0, fov_y_deg: 1.0e-24f32 },
+            Trace3D { sample_key: .Some(1233u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 1.0, 0.0) },
+        )
+        s_r9_n1.moving_instance(id_r9_n1, r9_n1_xf, r9_n1_xf, Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(2.0, 0.0, 0.0) })
+        let r9_n1_mean = openpbr_mean(trace_size(g_r8, s_r9_n1, 4u32, 4u32)?)
+        assert r9_n1_mean.x > 1.99 && r9_n1_mean.y < 1.0e-5
+
+        // 13. WtVal exact 6-product degeneracy check (Codex R9 New #2):
+        // (L,L,0),(h,0,0),(0,0,0) with L = 2^24, h = 2^-126 has normal doubled area 2^-102;
+        // -Z ray at (2h, 1.5h) hits strictly inside (RED).
+        let m_r9_n2 = Mesh3D {}
+        m_r9_n2.vertex(v3(x24, x24, 0.0), cz, 0.0, 0.0)
+        m_r9_n2.vertex(v3(h126, 0.0, 0.0), cz, 1.0, 0.0)
+        m_r9_n2.vertex(v3(0.0, 0.0, 0.0), cz, 0.0, 1.0)
+        m_r9_n2.triangle(0, 1, 2)
+        let id_r9_n2 = g_r8.add(move m_r9_n2)
+        let s_r9_n2 = Scene3D {}
+        s_r9_n2.begin(
+            Camera3D { eye: v3(2.0f32 * h126, 1.5f32 * h126, 0.125f32), target: v3(2.0f32 * h126, 1.5f32 * h126, 0.0), focus_distance: 0.125f32, fov_y_deg: 1.5e-36f32 },
+            Trace3D { sample_key: .Some(1234u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 1.0, 0.0) },
+        )
+        s_r9_n2.moving_instance(id_r9_n2, Transform3D {}, Transform3D {}, Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(2.0, 0.0, 0.0) })
+        let r9_n2_mean = openpbr_mean(trace_size(g_r8, s_r9_n2, 1u32, 1u32)?)
+        assert r9_n2_mean.x > 1.99 && r9_n2_mean.y < 1.0e-5
+
+        // 14. WtVal barycentric exponent alignment under edge underflow (Codex R9 New #3):
+        // (0,0,0),(2^-65,0,0),(0,2^-65,0) with -Z ray at (2^-90, 2^-66, 1) has exact u = 2^-25 < 0.5;
+        // cutout opaque on u < 0.5 and transparent on u >= 0.5 MUST hit RED (not flip via u ~ 16/17).
+        let p_m65: f32 = 2.710505431213761e-20f32 // 2^-65
+        let p_m66: f32 = 0.5f32 * p_m65           // 2^-66
+        let p_m90: f32 = 8.077935669463161e-28f32 // 2^-90
+        let cut_half = g_r8.image(4u32, 1u32, [
+            255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+            0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8,
+        ])?
+        let m_r9_n3 = Mesh3D {}
+        m_r9_n3.vertex(v3(0.0, 0.0, 0.0), cz, 0.0, 0.0)
+        m_r9_n3.vertex(v3(p_m65, 0.0, 0.0), cz, 1.0, 0.0)
+        m_r9_n3.vertex(v3(0.0, p_m65, 0.0), cz, 0.0, 1.0)
+        m_r9_n3.triangle(0, 1, 2)
+        let id_r9_n3 = g_r8.add(move m_r9_n3)
+        let s_r9_n3 = Scene3D {}
+        s_r9_n3.begin(
+            Camera3D { eye: v3(p_m90, p_m66, 1.0), target: v3(p_m90, p_m66, 0.0), focus_distance: 1.0, fov_y_deg: 1.0e-30f32 },
+            Trace3D { sample_key: .Some(1235u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 1.0, 0.0) },
+        )
+        s_r9_n3.moving_instance(id_r9_n3, Transform3D {}, Transform3D {}, Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(2.0, 0.0, 0.0), alpha_map: cut_half, alpha_cutoff: 0.5 })
+        let r9_n3_mean = openpbr_mean(trace_size(g_r8, s_r9_n3, 4u32, 4u32)?)
+        assert r9_n3_mean.x > 1.99 && r9_n3_mean.y < 1.0e-5
+
+        // 15. Shadow continuation surface-offset parity with BSDF ray (Codex R9 New #4):
+        // z = -16 receiver, z = 0 flat thin slab, z = 2^-15 ignored opaque caster, z = +16 area light.
+        // Shadow traversal MUST re-origin at z = 2^-16 (matching BSDF), hit the ignored caster
+        // (vis.w = 1), and preserve full un-halved radiance matching the no-caster reference.
+        let z_cast_m15: f32 = 1.0f32 / 32768.0f32 // 2^-15
+        let s_r9_n4_ref = Scene3D {}
+        s_r9_n4_ref.begin(
+            Camera3D { eye: v3(0.0, 0.0, -14.0), target: v3(0.0, 0.0, -16.0), focus_distance: 2.0, fov_y_deg: 20.0 },
+            Trace3D { sample_key: .Some(1236u64), spp: 64u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+        )
+        s_r9_n4_ref.instance(p_col, Transform3D.at(v3(0.0, 0.0, -16.0)).scaled(16.0, 16.0, 1.0), Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.35 })
+        s_r9_n4_ref.instance(p_col, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(64.0, 64.0, 1.0), thin_mat)
+        s_r9_n4_ref.moving_instance(p_col, Transform3D.at(v3(80.0, 0.0, 0.0)), Transform3D.at(v3(80.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
+        s_r9_n4_ref.push_area_light(p_col, AreaLight { position: v3(0.0, 0.0, 16.0), target: v3(0.0, 0.0, -16.0), width: 14.0, height: 14.0, flux: v3(4000.0, 4000.0, 4000.0), ignore: 7u8 })
+        let r9_n4_ref_m = openpbr_mean(trace_size(g_col, s_r9_n4_ref, 4u32, 4u32)?)
+
+        let s_r9_n4_ign = Scene3D {}
+        s_r9_n4_ign.begin(
+            Camera3D { eye: v3(0.0, 0.0, -14.0), target: v3(0.0, 0.0, -16.0), focus_distance: 2.0, fov_y_deg: 20.0 },
+            Trace3D { sample_key: .Some(1236u64), spp: 64u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+        )
+        s_r9_n4_ign.instance(p_col, Transform3D.at(v3(0.0, 0.0, -16.0)).scaled(16.0, 16.0, 1.0), Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.35 })
+        s_r9_n4_ign.instance(p_col, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(64.0, 64.0, 1.0), thin_mat)
+        s_r9_n4_ign.instance(p_col, Transform3D.at(v3(0.0, 0.0, z_cast_m15)).scaled(64.0, 64.0, 1.0), Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, camera_visible: false, shadow_group: 7u8 })
+        s_r9_n4_ign.moving_instance(p_col, Transform3D.at(v3(80.0, 0.0, 0.0)), Transform3D.at(v3(80.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
+        s_r9_n4_ign.push_area_light(p_col, AreaLight { position: v3(0.0, 0.0, 16.0), target: v3(0.0, 0.0, -16.0), width: 14.0, height: 14.0, flux: v3(4000.0, 4000.0, 4000.0), ignore: 7u8 })
+        let r9_n4_ign_m = openpbr_mean(trace_size(g_col, s_r9_n4_ign, 4u32, 4u32)?)
+        assert r9_n4_ref_m.x > 0.2 && r9_n4_ign_m.x > 0.90f32 * r9_n4_ref_m.x && r9_n4_ign_m.x < 1.10f32 * r9_n4_ref_m.x
     }
 }
 
@@ -472,7 +578,8 @@ test "bloodshot: Vulkan moving fail-closed validation and unified static/moving 
         let c2_rej = try { let _ = trace_size(gr, scancel_r5, 4u32, 4u32)?; false } catch { Error { kind: _, detail } => detail.contains("bounds exceed float32 range") }
         assert c2_rej
 
-        // Out-of-envelope mesh coords (|v| = 2^75 > 2^24, Codex R7 P1-2) must fail closed to CPU.
+        // Out-of-envelope mesh coords (|v| = 2^75 > 2^24, Codex R7 P1-2) and subnormal
+        // inputs (h = 2^-127 < FLT_MIN, Codex R9 P1-1) must fail closed to CPU.
         let g_big = Geometry3D {}
         let big_m = Mesh3D {}
         big_m.vertex(v3(0.0, 0.0, 0.0), cz, 0.0, 0.0)
@@ -485,6 +592,26 @@ test "bloodshot: Vulkan moving fail-closed validation and unified static/moving 
         s_big.moving_instance(big_id, Transform3D {}, Transform3D {}, Material3D {})
         let big_rej = try { let _ = trace_size(g_big, s_big, 4u32, 4u32)?; false } catch { Error { kind: _, detail } => detail.contains("bounds exceed float32 range") }
         assert big_rej
+
+        let h127: f32 = 1.17549435e-38f32 * 0.5f32 // 2^-127 subnormal
+        let g_sub = Geometry3D {}
+        let sub_m = Mesh3D {}
+        sub_m.vertex(v3(-h127, -16777216.0f32, 0.0), cz, 0.0, 0.0)
+        sub_m.vertex(v3(1.5f32 * h127, 16777216.0f32, 0.0), cz, 0.5, 0.5)
+        sub_m.vertex(v3(1.0, 0.0, 0.0), cz, 1.0, 1.0)
+        sub_m.triangle(0, 1, 2)
+        let sub_id = g_sub.add(move sub_m)
+        let s_sub = Scene3D {}
+        s_sub.begin(rcam, rtr)
+        s_sub.moving_instance(sub_id, Transform3D {}, Transform3D {}, Material3D {})
+        let sub_rej = try { let _ = trace_size(g_sub, s_sub, 4u32, 4u32)?; false } catch { Error { kind: _, detail } => detail.contains("bounds exceed float32 range") }
+        assert sub_rej
+
+        let s_sub_pose = Scene3D {}
+        s_sub_pose.begin(rcam, rtr)
+        s_sub_pose.moving_instance(rb, Transform3D.at(v3(h127, 0.0, 0.0)), Transform3D.at(v3(0.2, 0.0, 0.0)), Material3D {})
+        let sub_pose_rej = try { let _ = trace_size(gr, s_sub_pose, 4u32, 4u32)?; false } catch { Error { kind: _, detail } => detail.contains("bounds exceed float32 range") }
+        assert sub_pose_rej
 
         // Moving-work and unified exactStatic TDR dispatch budget checks:
         // (1) Per-ray moving cap (5 * 16,128 = 80,640 > 65,536) and > 256 moving draws cap.

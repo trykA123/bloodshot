@@ -354,6 +354,8 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
                             unsigned ignore,uint32_t within,uint32_t seed,
                             const Object *star,bool *skipped,float *hit_t) {
   float end=star ? FLT_MAX : endpoint(length);
+  float walked=0.f;
+  V end_pos=p+end*d;
   bool clear_shadow=pt_clear_shadow(w);
   const bool has_med=w->mediums!=NULL;
   PtMediumStack media={0};
@@ -376,13 +378,15 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       pt_null_medium_shadow_solid(w,p,d,start,end,time,ignore,&h);
     const Object *o=w->objects+h.id;
     if (star && o==star && !pt_is_sphere_hit(w,h.id)) {
-      if (hit_t) *hit_t=h.t;
+      if (hit_t) *hit_t=walked+h.t;
       return (has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,h.t,time,k,seed) : tau;
     }
     const Material *m=&o->m;
+    bool stepped_ignore=false;
     if (ignore && !m->finish.w && (((unsigned)m->origin.w>>1)&255u)==ignore) {
       // A source inside its own housing still sees every other caster.
       if (skipped) *skipped=true;
+      stepped_ignore=true;
     } else if (m->finish.w==-6) {
       // Both broad faces share one instance. Pay half the optical
       // depth at each crossing, using the normal at this shutter time.
@@ -472,6 +476,26 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       tau*=td;
       if (peak(tau)<1.e-6f) return rgb(0);
     } else return rgb(0);
+    // Match BSDF transmitted-ray surface offset (pt_offset(&sf, -sf.geometric))
+    // so shadow rays never leap over ignored occluders immediately behind slabs.
+    if (!stepped_ignore && !pt_is_sphere_hit(w,h.id) && !o->null_med) {
+      Surface sf=pt_surface(w,h,(Ray){p,d},time,0,(Axes){0},false,false);
+      V next_p=pt_offset(&sf,-sf.geometric);
+      float fwd=dot(next_p-sf.p,d);
+      if (dot(sf.geometric,sf.geometric)>.5f && dot(next_p-sf.p,-sf.geometric)>0.f && fwd>=0.f && isfinite(fwd)) {
+        float adv=h.t+fwd;
+        walked+=adv;
+        p=next_p;
+        seg_start-=adv;
+        start=0.f;
+        if (!star) {
+          end=dot(end_pos-next_p,d);
+          if (!(end>0.f))
+            return (has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,0.f,time,k,seed) : tau;
+        }
+        continue;
+      }
+    }
     start=h.t+hi(0x1p-19f,h.t*0x1p-18f);
     if (start>=end)
       return star ? rgb(0) : ((has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);

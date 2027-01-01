@@ -67,133 +67,141 @@ vec2 wtTwoProd(float a,float b) {
     precise float e=e2+t3;
     return vec2(p,e);
 }
-vec2 wtTwoProdSafe(float a,float b) {
-    if (a==0. || b==0.) return vec2(0.);
-    int ea,eb;
-    float ma=wtFrexp(a,ea),mb=wtFrexp(b,eb);
-    vec2 p=wtTwoProd(ma,mb);
-    int e=ea+eb;
-    return vec2(wtPow2(p.x,e),wtPow2(p.y,e));
+// Exact error-free sum of two normalized WtVals across arbitrary int32 exponents.
+// When |a.e - b.e| >= 25 the operands are strictly non-overlapping (no shifting, no FTZ).
+WtVal wtTwoSumVal(WtVal a,WtVal b,out WtVal err,out bool act) {
+    act=false;
+    if (a.m==0.) { err=WtVal(0.,0); return b; }
+    if (b.m==0.) { err=WtVal(0.,0); return a; }
+    if (a.e<b.e) { WtVal t=a; a=b; b=t; }
+    int de=a.e-b.e;
+    if (de>=25) { err=b; return a; }
+    float bm=ldexp(b.m,-de);
+    vec2 s=wtTwoSum(a.m,bm);
+    if (s.x==a.m && s.y==bm) { err=b; return a; }
+    act=true;
+    int es,ee;
+    WtVal hi=s.x==0. ? WtVal(0.,0) : WtVal(frexp(s.x,es),a.e+es);
+    err=s.y==0. ? WtVal(0.,0) : WtVal(frexp(s.y,ee),a.e+ee);
+    return hi;
 }
-vec2 wtDfAdd(vec2 a,vec2 b) {
-    vec2 s=wtTwoSum(a.x,b.x),t=wtTwoSum(a.y,b.y);
-    precise float c=s.y+t.x;
-    vec2 v=wtTwoSum(s.x,c);
-    precise float w=t.y+v.y;
-    return wtTwoSum(v.x,w);
+WtVal wtTwoProdVal(WtVal a,WtVal b,out WtVal err) {
+    if (a.m==0. || b.m==0.) { err=WtVal(0.,0); return WtVal(0.,0); }
+    vec2 p=wtTwoProd(a.m,b.m);
+    int ep,ee,e=a.e+b.e;
+    WtVal hi=WtVal(frexp(p.x,ep),e+ep);
+    err=p.y==0. ? WtVal(0.,0) : WtVal(frexp(p.y,ee),e+ee);
+    return hi;
 }
-float wtPop(inout float q,float e) {
-    vec2 w=wtTwoSum(q,e);
-    q=w.x;
-    return w.y;
-}
-// 5-sweep Ogita-Rump-Oishi SumK distillation on 8 scalar floats (no arrays,
-// NoContraction, 0 Fma). Eliminates arbitrary multi-level cancellation across
-// all 8 summands while keeping loop body tiny (7 wtTwoSum ops) for fast JIT.
-vec2 wtExpand8(float e0,float e1,float e2,float e3,float e4,float e5,float e6,float e7) {
-    for (int p=0;p<5;p++) {
-        float q=e0;
-        e0=wtPop(q,e1); e1=wtPop(q,e2); e2=wtPop(q,e3); e3=wtPop(q,e4);
-        e4=wtPop(q,e5); e5=wtPop(q,e6); e6=wtPop(q,e7); e7=q;
+WtVal wtPopVal(inout WtVal q,WtVal e,inout bool act,inout int prevE) {
+    WtVal r;
+    bool stepAct;
+    q=wtTwoSumVal(q,e,r,stepAct);
+    if (stepAct) act=true;
+    if (r.m!=0.) {
+        if (r.e<prevE+25) act=true;
+        prevE=r.e;
     }
-    float lo=e0;
-    wtPop(lo,e1); wtPop(lo,e2); wtPop(lo,e3); wtPop(lo,e4); wtPop(lo,e5); wtPop(lo,e6);
-    return wtTwoSum(e7,lo);
+    return r;
 }
-// Exact 8-term Shewchuk row: m0*ap.x + m1*ap.y + m2*ap.z + orig - rayO.
-// Preserves tiny summands (e.g. 2^-75) even when s*s and origin cancel 2^-46 terms.
-vec2 wtRowRel(float m0,float m1,float m2,vec3 ap,float orig,float rayO) {
-    vec2 p0=wtTwoProdSafe(m0,ap.x),p1=wtTwoProdSafe(m1,ap.y),p2=wtTwoProdSafe(m2,ap.z);
-    return wtExpand8(p0.x,p0.y,p1.x,p1.y,p2.x,p2.y,orig,-rayO);
+WtVal wtSum4Val(WtVal e0,WtVal e1,WtVal e2,WtVal e3) {
+    for (int p=0;p<4;p++) {
+        WtVal q=e0;
+        bool act=false;
+        int prevE=-1000000000;
+        e0=wtPopVal(q,e1,act,prevE); e1=wtPopVal(q,e2,act,prevE); e2=wtPopVal(q,e3,act,prevE); e3=q;
+        if (q.m!=0. && q.e<prevE+25) act=true;
+        if (!act) break;
+    }
+    if (e3.m!=0.) return e3;
+    if (e2.m!=0.) return e2;
+    return e1.m!=0. ? e1 : e0;
 }
-float wtDotRel(vec2 rx,vec2 ry,vec2 rz,vec3 ng) {
-    vec2 q0=wtTwoProd(rx.x,ng.x),q1=wtTwoProd(ry.x,ng.y),q2=wtTwoProd(rz.x,ng.z);
-    if (abs(q0.x)<abs(q2.x)) { vec2 t=q0; q0=q2; q2=t; }
-    if (abs(q1.x)<abs(q2.x)) { vec2 t=q1; q1=q2; q2=t; }
-    vec2 s=wtDfAdd(wtDfAdd(q0,q1),q2);
-    vec2 r0=wtTwoSum(rx.y*ng.x,ry.y*ng.y);
-    vec2 res=wtDfAdd(s,wtDfAdd(r0,vec2(rz.y*ng.z,0.)));
-    return res.x!=0. ? res.x : res.y;
+// Exact 8-term WtVal distillation with early exit when strictly non-overlapping.
+WtVal wtSum8Val(WtVal e0,WtVal e1,WtVal e2,WtVal e3,WtVal e4,WtVal e5,WtVal e6,WtVal e7,out WtVal lo) {
+    for (int p=0;p<8;p++) {
+        WtVal q=e0;
+        bool act=false;
+        int prevE=-1000000000;
+        e0=wtPopVal(q,e1,act,prevE); e1=wtPopVal(q,e2,act,prevE); e2=wtPopVal(q,e3,act,prevE);
+        e3=wtPopVal(q,e4,act,prevE); e4=wtPopVal(q,e5,act,prevE); e5=wtPopVal(q,e6,act,prevE);
+        e6=wtPopVal(q,e7,act,prevE); e7=q;
+        if (q.m!=0. && q.e<prevE+25) act=true;
+        if (!act) break;
+    }
+    WtVal hi=e7;
+    lo=WtVal(0.,0);
+    if (e6.m!=0.) { if (hi.m==0.) hi=e6; else lo=e6; }
+    if (e5.m!=0. && lo.m==0.) { if (hi.m==0.) hi=e5; else lo=e5; }
+    if (e4.m!=0. && lo.m==0.) { if (hi.m==0.) hi=e4; else lo=e4; }
+    if (e3.m!=0. && lo.m==0.) { if (hi.m==0.) hi=e3; else lo=e3; }
+    if (e2.m!=0. && lo.m==0.) { if (hi.m==0.) hi=e2; else lo=e2; }
+    if (e1.m!=0. && lo.m==0.) { if (hi.m==0.) hi=e1; else lo=e1; }
+    if (e0.m!=0. && lo.m==0.) { if (hi.m==0.) hi=e0; else lo=e0; }
+    return hi;
+}
+// Exact 12-term zero predicate for 2D triangle area x0*y1 - y0*x1 + x1*y2 - y1*x2 + x2*y0 - y2*x0.
+bool wtSum12Zero(WtVal e0,WtVal e1,WtVal e2,WtVal e3,WtVal e4,WtVal e5,
+                 WtVal e6,WtVal e7,WtVal e8,WtVal e9,WtVal e10,WtVal e11) {
+    for (int p=0;p<14;p++) {
+        WtVal q=e0;
+        bool act=false;
+        int prevE=-1000000000;
+        e0=wtPopVal(q,e1,act,prevE); e1=wtPopVal(q,e2,act,prevE); e2=wtPopVal(q,e3,act,prevE);
+        e3=wtPopVal(q,e4,act,prevE); e4=wtPopVal(q,e5,act,prevE); e5=wtPopVal(q,e6,act,prevE);
+        e6=wtPopVal(q,e7,act,prevE); e7=wtPopVal(q,e8,act,prevE); e8=wtPopVal(q,e9,act,prevE);
+        e9=wtPopVal(q,e10,act,prevE); e10=wtPopVal(q,e11,act,prevE); e11=q;
+        if (q.m!=0. && q.e<prevE+25) act=true;
+        if (!act) break;
+    }
+    return e11.m==0. && e10.m==0. && e9.m==0. && e8.m==0. && e7.m==0. && e6.m==0. &&
+           e5.m==0. && e4.m==0. && e3.m==0. && e2.m==0. && e1.m==0. && e0.m==0.;
+}
+// Exact 8-term WtVal row: m0*ap.x + m1*ap.y + m2*ap.z + orig - rayO.
+WtVal wtRowRelVal(float m0,float m1,float m2,vec3 ap,float orig,float rayO,out WtVal lo) {
+    WtVal p0l,p1l,p2l;
+    WtVal p0h=wtTwoProdVal(wtNorm(m0),wtNorm(ap.x),p0l);
+    WtVal p1h=wtTwoProdVal(wtNorm(m1),wtNorm(ap.y),p1l);
+    WtVal p2h=wtTwoProdVal(wtNorm(m2),wtNorm(ap.z),p2l);
+    return wtSum8Val(p0h,p0l,p1h,p1l,p2h,p2l,wtNorm(orig),wtNorm(-rayO),lo);
+}
+float wtDivToF32(WtVal num,WtVal dn) {
+    if (num.m==0. || dn.m==0.) return 0.;
+    int de=num.e-dn.e;
+    if (de>130) return copySign1(num.m*dn.m)*3.4028234e38;
+    if (de<-160) return 0.;
+    return wtPow2(num.m/dn.m,de);
 }
 float nextRayT(float t) {
     if (t<1.1754944e-38) return 1.1754944e-38;
     uint bits=floatBitsToUint(t);
     return bits>=0x7f7ffffeu ? 3.4028234e38 : uintBitsToFloat(bits+1u);
 }
-// Exact per-factor frexp-separated 2x2 determinant (a*b - c*d).
-// Each factor is decomposed independently into m in [0.5, 1) and exponent e, so
-// extreme exponent mixes (e.g. 2^-126 with 2^24) never underflow or flip sign.
-float wtDet2(float a,float b,float c,float d) {
-    bool z1=(a==0. || b==0.),z2=(c==0. || d==0.);
-    if (z1 && z2) return 0.;
-    if (z1) {
-        int ec,ed;
-        float mc=wtFrexp(c,ec),md=wtFrexp(d,ed);
-        return -wtScaleSigned(mc*md,ec+ed);
-    }
-    if (z2) {
-        int ea,eb;
-        float ma=wtFrexp(a,ea),mb=wtFrexp(b,eb);
-        return wtScaleSigned(ma*mb,ea+eb);
-    }
-    int ea,eb,ec,ed;
-    float ma=wtFrexp(a,ea),mb=wtFrexp(b,eb),mc=wtFrexp(c,ec),md=wtFrexp(d,ed);
-    int e1=ea+eb,e2=ec+ed,de=e1-e2;
-    vec2 p1=wtTwoProd(ma,mb),p2=wtTwoProd(mc,md);
-    if (de>=3) {
-        precise float r=p1.x-(de<30 ? ldexp(p2.x,-de) : 0.);
-        return wtScaleSigned(r,e1);
-    }
-    if (de<=-3) {
-        precise float r=(de>-30 ? ldexp(p1.x,de) : 0.)-p2.x;
-        return wtScaleSigned(r,e2);
-    }
-    int em=max(e1,e2);
-    vec2 s1=ldexp(p1,ivec2(e1-em)),s2=ldexp(p2,ivec2(e2-em));
-    vec2 diff=wtDfAdd(s1,-s2);
-    float r=diff.x!=0. ? diff.x : diff.y;
-    return wtScaleSigned(r,em);
+// Exact normalized 2x2 determinant (a*b - c*d) as WtVal: never overflows,
+// never underflows, never clamps tiny numerators up to FLT_MIN.
+WtVal wtDet2Val(float a,float b,float c,float d) {
+    WtVal p1l,p2l;
+    WtVal p1h=wtTwoProdVal(wtNorm(a),wtNorm(b),p1l);
+    WtVal p2h=wtTwoProdVal(wtNorm(c),wtNorm(d),p2l);
+    p2h.m=-p2h.m; p2l.m=-p2l.m;
+    return wtSum4Val(p1h,p2h,p1l,p2l);
 }
-// Full double-float multiply including lo*lo (a.y*b.y) so O(eps^2) areas
-// like (1+2e)^2 - (1+4e) or (1+h)^2 - (1+2h) are preserved exactly.
-vec2 wtDfMul(vec2 a,vec2 b) {
-    vec2 p=wtTwoProd(a.x,b.x);
-    precise float t1=a.x*b.y,t2=a.y*b.x,t3=a.y*b.y;
-    vec2 s1=wtTwoSum(p.y,t1),s2=wtTwoSum(t2,t3);
-    vec2 s3=wtTwoSum(s1.x,s2.x);
-    vec2 h=wtTwoSum(p.x,s3.x);
-    precise float rem=h.y+(s1.y+(s2.y+s3.y));
-    return wtTwoSum(h.x,rem);
-}
-vec2 wtSubExact(float a,float b,out int e) {
-    float m=max(abs(a),abs(b));
-    if (m==0. || isnan(m) || isinf(m)) { e=0; return vec2(0.); }
-    e=m>1.e30 ? 64 : (m<1.e-30 ? -64 : 0);
-    vec2 d=wtTwoSum(wtPow2(a,-e),wtPow2(-b,-e));
-    if (d.x==0.) { e=0; return vec2(0.); }
-    int ed=wtScaleExp(abs(d.x));
-    e+=ed;
-    return wtPow2V2(d,-ed);
-}
+// Exact 2D collinearity check using the 6-product expansion (no subtraction underflow).
 bool wtCross2ZeroExact(float x0,float y0,float x1,float y1,float x2,float y2) {
-    int edx1,edy1,edx2,edy2;
-    vec2 dx1=wtSubExact(x1,x0,edx1),dy1=wtSubExact(y1,y0,edy1);
-    vec2 dx2=wtSubExact(x2,x0,edx2),dy2=wtSubExact(y2,y0,edy2);
-    bool z1=(dx1.x==0. || dy2.x==0.),z2=(dy1.x==0. || dx2.x==0.);
-    if (z1 && z2) return true;
-    if (z1 || z2) return false;
-    int e1=edx1+edy2,e2=edy1+edx2;
-    if (abs(e1-e2)>=3) return false;
-    vec2 p1=wtDfMul(dx1,dy2),p2=wtDfMul(dy1,dx2);
-    int em=max(e1,e2);
-    vec2 s1=wtPow2V2(p1,e1-em),s2=wtPow2V2(p2,e2-em);
-    vec2 d=wtDfAdd(s1,-s2);
-    return d.x==0. && d.y==0.;
+    WtVal nx0=wtNorm(x0),ny0=wtNorm(y0),nx1=wtNorm(x1),ny1=wtNorm(y1),nx2=wtNorm(x2),ny2=wtNorm(y2);
+    WtVal a1,b1,c1,d1,e1,f1;
+    WtVal a0=wtTwoProdVal(nx0,ny1,a1),b0=wtTwoProdVal(ny0,nx1,b1);
+    WtVal c0=wtTwoProdVal(nx1,ny2,c1),d0=wtTwoProdVal(ny1,nx2,d1);
+    WtVal e0=wtTwoProdVal(nx2,ny0,e1),f0=wtTwoProdVal(ny2,nx0,f1);
+    b0.m=-b0.m; b1.m=-b1.m; d0.m=-d0.m; d1.m=-d1.m; f0.m=-f0.m; f1.m=-f1.m;
+    return wtSum12Zero(a0,b0,c0,d0,e0,f0,a1,b1,c1,d1,e1,f1);
 }
 bool wtTriZeroExact(vec3 v0,vec3 v1,vec3 v2) {
-    return wtCross2ZeroExact(v0.x,v0.y,v1.x,v1.y,v2.x,v2.y) &&
-           wtCross2ZeroExact(v0.y,v0.z,v1.y,v1.z,v2.y,v2.z) &&
-           wtCross2ZeroExact(v0.z,v0.x,v1.z,v1.x,v2.z,v2.x);
+    for (int pl=0;pl<3;pl++) {
+        int i=pl,j=pl==2 ? 0 : pl+1;
+        if (!wtCross2ZeroExact(v0[i],v0[j],v1[i],v1[j],v2[i],v2[j])) return false;
+    }
+    return true;
 }
 vec2 wtProj(float vx,float vy,float vz,float sx,float sy) {
     precise float x=vx-sx*vz;
@@ -206,18 +214,19 @@ float wtSum3(float a,float b,float c) {
     return abc;
 }
 // Canonical endpoint order keeps shared edges strictly antisymmetric;
-// per-factor frexp wtDet2 preserves exact sign across any scale mix.
-float wtEdge(vec2 p,vec2 q) {
-    if (all(equal(p,q))) return 0.;
+// WtVal preserves exact signs and relative barycentric exponents across any scale.
+WtVal wtEdgeVal(vec2 p,vec2 q) {
+    if (all(equal(p,q))) return WtVal(0.,0);
     bool flip=(p.x>q.x) || (p.x==q.x && p.y>q.y);
     vec2 a=flip ? q : p,b=flip ? p : q;
-    precise float e=wtDet2(a.x,b.y,a.y,b.x);
-    return flip ? -e : e;
+    WtVal e=wtDet2Val(a.x,b.y,a.y,b.x);
+    if (flip) e.m=-e.m;
+    return e;
 }
 // Plane-equation hit distance from the two shortest edges anchored at their
-// shared vertex using exact 8-term Shewchuk rows wtRowRel(basisM, ap, origin, rayO)
-// and power-of-two scaled normal/relative dot product so residuals (e.g. 2^-75)
-// and opposing offsets stay exact; returns -1 only when behind-origin is certified.
+// shared vertex, evaluated entirely in normalized WtVal arithmetic so opposing
+// offsets, tiny residuals (e.g. 2^-126 after canceling 2^-76 terms), and extreme
+// edge scales never overflow or underflow; returns -1 only when behind-origin is certified.
 float triPlaneT(mat3 basisM,vec3 origin,vec3 rayO,vec3 d,vec3 p0,vec3 p1,vec3 p2,float fallback) {
     vec3 e0=basisM*(p1-p0),e1=basisM*(p2-p1),e2=basisM*(p0-p2);
     float me=max(peak(abs(e0)),max(peak(abs(e1)),peak(abs(e2))));
@@ -225,32 +234,43 @@ float triPlaneT(mat3 basisM,vec3 origin,vec3 rayO,vec3 d,vec3 p0,vec3 p1,vec3 p2
     int ee=wtScaleExp(me);
     vec3 s0=wtPow2V3(e0,-ee),s1=wtPow2V3(e1,-ee),s2=wtPow2V3(e2,-ee);
     float l0=dot(s0,s0),l1=dot(s1,s1),l2=dot(s2,s2);
-    vec3 ng,ap;
-    if (l0>=l1 && l0>=l2) { ng=cross(s1,s2); ap=p2; }
-    else if (l1>=l2) { ng=cross(s2,s0); ap=p0; }
-    else { ng=cross(s0,s1); ap=p1; }
-    float mng=peak(abs(ng));
-    if (!(mng>0.) || isinf(mng)) return fallback;
-    ng=wtPow2V3(ng,-wtScaleExp(mng));
-    float dn=dot(d,ng);
-    if (!(abs(dn)>=1.e-30 && abs(dn)<1.e30)) return fallback;
-    vec2 rx=wtRowRel(basisM[0].x,basisM[1].x,basisM[2].x,ap,origin.x,rayO.x);
-    vec2 ry=wtRowRel(basisM[0].y,basisM[1].y,basisM[2].y,ap,origin.y,rayO.y);
-    vec2 rz=wtRowRel(basisM[0].z,basisM[1].z,basisM[2].z,ap,origin.z,rayO.z);
-    float mrel=max(ng.x!=0. ? abs(rx.x) : 0.,
-                   max(ng.y!=0. ? abs(ry.x) : 0.,ng.z!=0. ? abs(rz.x) : 0.));
-    if (isnan(mrel) || isinf(mrel)) return fallback;
-    if (mrel==0.) return -1.;
-    int er=wtScaleExp(mrel);
-    vec2 srx=ng.x!=0. ? wtPow2V2(rx,-er) : vec2(0.);
-    vec2 sry=ng.y!=0. ? wtPow2V2(ry,-er) : vec2(0.);
-    vec2 srz=ng.z!=0. ? wtPow2V2(rz,-er) : vec2(0.);
-    float numS=wtDotRel(srx,sry,srz,ng);
-    if (isnan(numS) || isinf(numS)) return fallback;
-    float errNumS=4.e-7*dot(abs(vec3(srx.x,sry.x,srz.x)),abs(ng));
-    if ((numS==0. && errNumS==0.) || ((numS<0.)!=(dn<0.) && abs(numS)>errNumS)) return -1.;
-    if (numS==0. || (numS<0.)!=(dn<0.)) return fallback;
-    float t=wtPow2(numS/dn,er);
+    vec3 ea,eb,ap;
+    if (l0>=l1 && l0>=l2) { ea=e1; eb=e2; ap=p2; }
+    else if (l1>=l2) { ea=e2; eb=e0; ap=p0; }
+    else { ea=e0; eb=e1; ap=p1; }
+    WtVal ngx=WtVal(0.,0),ngy=WtVal(0.,0),ngz=WtVal(0.,0);
+    for (int c=0;c<3;c++) {
+        int a=c==2 ? 0 : c+1,b=a==2 ? 0 : a+1;
+        WtVal g=wtDet2Val(ea[a],eb[b],ea[b],eb[a]);
+        if (c==0) ngx=g; else if (c==1) ngy=g; else ngz=g;
+    }
+    if (ngx.m==0. && ngy.m==0. && ngz.m==0.) return fallback;
+    WtVal d0l,d1l,d2l;
+    WtVal d0h=wtTwoProdVal(wtNorm(d.x),ngx,d0l);
+    WtVal d1h=wtTwoProdVal(wtNorm(d.y),ngy,d1l);
+    WtVal d2h=wtTwoProdVal(wtNorm(d.z),ngz,d2l);
+    WtVal dn=wtSum4Val(d0h,d1h,d2h,WtVal(0.,0));
+    if (dn.m==0.) return fallback;
+    WtVal rxh,rxl,ryh,ryl,rzh,rzl;
+    for (int ax=0;ax<3;ax++) {
+        WtVal lo,hi=wtRowRelVal(basisM[0][ax],basisM[1][ax],basisM[2][ax],ap,origin[ax],rayO[ax],lo);
+        if (ax==0) { rxh=hi; rxl=lo; }
+        else if (ax==1) { ryh=hi; ryl=lo; }
+        else { rzh=hi; rzl=lo; }
+    }
+    WtVal q0l,q1l,q2l,r0l,r1l,r2l,nlo;
+    WtVal q0h=wtTwoProdVal(rxh,ngx,q0l),q1h=wtTwoProdVal(ryh,ngy,q1l),q2h=wtTwoProdVal(rzh,ngz,q2l);
+    WtVal r0h=wtTwoProdVal(rxl,ngx,r0l),r1h=wtTwoProdVal(ryl,ngy,r1l),r2h=wtTwoProdVal(rzl,ngz,r2l);
+    WtVal nhi=wtSum8Val(q0h,q0l,q1h,q1l,q2h,q2l,r0h,r1h,nlo);
+    WtVal num=wtSum4Val(nhi,nlo,r2h,WtVal(0.,0));
+    int errE=-1000000000;
+    if (q0h.m!=0.) errE=max(errE,q0h.e);
+    if (q1h.m!=0.) errE=max(errE,q1h.e);
+    if (q2h.m!=0.) errE=max(errE,q2h.e);
+    if (errE==-1000000000) return -1.;
+    if (num.m==0.) return fallback;
+    if ((num.m<0.)!=(dn.m<0.)) return num.e>errE-19 ? -1. : fallback;
+    float t=wtDivToF32(num,dn);
     return (isnan(t) || isinf(t) || !(t>0.)) ? fallback : t;
 }
 // Fixed-function and Woop ray-query intersectors can report a small positive
@@ -339,12 +359,19 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
             vec2 pa=wtProj(va[kx],va[ky],va[kz],sx,sy);
             vec2 pb=wtProj(vb[kx],vb[ky],vb[kz],sx,sy);
             vec2 pc=wtProj(vc[kx],vc[ky],vc[kz],sx,sy);
-            // Host envelope (|v|<=2^24, |C| in [2^-20,2^20]) bounds |pa,pb,pc| <= 2^47,
-            // and per-factor frexp wtDet2 preserves exact edge signs across any scale mix.
-            float u0=wtEdge(pc,pb);
-            float u1=wtEdge(pa,pc);
-            float u2=wtEdge(pb,pa);
-            if ((u0<0. || u1<0. || u2<0.) && (u0>0. || u1>0. || u2>0.)) continue;
+            // Host envelope forbids subnormal inputs and bounds |pa,pb,pc| <= 2^47;
+            // normalized WtVal edge determinants keep exact signs and barycentric ratios
+            // across arbitrary exponent ranges without underflow clamping.
+            WtVal w0=wtEdgeVal(pc,pb),w1=wtEdgeVal(pa,pc),w2=wtEdgeVal(pb,pa);
+            if ((w0.m<0. || w1.m<0. || w2.m<0.) && (w0.m>0. || w1.m>0. || w2.m>0.)) continue;
+            if (w0.m==0. && w1.m==0. && w2.m==0.) continue;
+            int eMax=-1000000000;
+            if (w0.m!=0.) eMax=max(eMax,w0.e);
+            if (w1.m!=0.) eMax=max(eMax,w1.e);
+            if (w2.m!=0.) eMax=max(eMax,w2.e);
+            float u0=w0.m==0. ? 0. : wtPow2(w0.m,w0.e-eMax);
+            float u1=w1.m==0. ? 0. : wtPow2(w1.m,w1.e-eMax);
+            float u2=w2.m==0. ? 0. : wtPow2(w2.m,w2.e-eMax);
             float det=wtSum3(u0,u1,u2);
             if (!(det!=0.) || isnan(det) || isinf(det)) continue;
             float tw=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
@@ -539,15 +566,17 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
     vec3 trans=vec3(1);
     MediumStack media=emptyMedia();
     uint transHits=0u;
-    float segStart=start;
+    float walked=0.,origEnd=end,segStart=start;
+    vec3 endPos=r.o+end*r.d;
     bool automatic=hasGlass && !hasDispersion && cam.quality.z>0. && cam.history.y==0. &&
                    cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
     for (int k=0;k<32;k++) {
         Hit h=traceRaySkipped(r,2u,start,end,skip,false,skipped);
-        if (h.id==none) return isStar ? vec4(0) : vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
+        if (h.id==none) return isStar ? vec4(0) : vec4(trans*lastStretch(media,segStart,origEnd),skipped ? 1. : 0.);
+        float curDist=walked+h.t;
         if (isStar && h.id==starId) {
-            hitT=h.t;
-            return vec4(trans*lastStretch(media,segStart,h.t),skipped ? 1. : 0.);
+            hitT=curDist;
+            return vec4(trans*lastStretch(media,segStart,curDist),skipped ? 1. : 0.);
         }
         Object m=objects[h.id];
         if (hasPane && m.finish.w==-6.) {
@@ -581,7 +610,7 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
                     float omc=1.-saturate(abs(dot(r.d,g)));
                     trans*=1.-min(f0+(1.-f0)*sq(sq(omc))*omc,.92);
                 }
-                float seg=max(0.,h.t-segStart);
+                float seg=max(0.,curDist-segStart);
                 if (seg>0.) {
                     if (cur!=none) {
                         vec3 sa=objects[cur].medium.xyz;
@@ -598,7 +627,7 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
                         if (peak(m.medium.xyz)<=0.) trans*=m.base.xyz;
                     }
                 }
-                segStart=h.t;
+                segStart=curDist;
                 if (peak(trans)<=0.) return vec4(0);
             }
         } else if (automatic && m.medium.w>1. && m.optic.z==0.) {
@@ -618,8 +647,32 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
                 }
             }
         } else return vec4(0);
-        start=h.t+max(1./524288.,h.t/262144.);
-        if (start>=end) return isStar ? vec4(0) : vec4(trans*lastStretch(media,segStart,end),skipped ? 1. : 0.);
+        // Match integrate.glsl:429 surfOffset(s, -s.geometric) continuation so shadow
+        // traversal and transmitted BSDF rays agree on occluders immediately behind slabs.
+        uvec3 sx=corners(h.id,h.tri);
+        vec3 sp0=vertices[sx.x].a.xyz,sp1=vertices[sx.y].a.xyz,sp2=vertices[sx.z].a.xyz;
+        Pose smp=poseAt(m,rayTime);
+        mat3 str=smp.basis;
+        vec3 sg=unit(cross(str*(sp1-sp0),str*(sp2-sp0)));
+        if (dot(sg,r.d)>0.) sg=-sg;
+        vec3 slp=(1.-h.uv.x-h.uv.y)*sp0+h.uv.x*sp1+h.uv.y*sp2;
+        vec3 sspan=max(abs(sp0),max(abs(sp1),abs(sp2)));
+        vec3 swerr=abs(str[0])*sspan.x+abs(str[1])*sspan.y+abs(str[2])*sspan.z;
+        vec3 hitP=smp.origin+str*slp;
+        vec3 nextO=offsetErr(hitP,-sg,dot(abs(sg),swerr)/524288.);
+        float fwd=dot(nextO-hitP,r.d);
+        if (dot(sg,sg)>.5 && dot(nextO-hitP,-sg)>0. && fwd>=0.) {
+            walked+=h.t+fwd;
+            r.o=nextO;
+            start=0.;
+            if (!isStar) {
+                end=dot(endPos-nextO,r.d);
+                if (!(end>0.)) return vec4(trans*lastStretch(media,segStart,origEnd),skipped ? 1. : 0.);
+            }
+        } else {
+            start=h.t+max(1./524288.,h.t/262144.);
+            if (start>=end) return isStar ? vec4(0) : vec4(trans*lastStretch(media,segStart,origEnd),skipped ? 1. : 0.);
+        }
     }
     return vec4(0);
 }
