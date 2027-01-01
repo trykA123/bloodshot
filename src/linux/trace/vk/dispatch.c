@@ -68,25 +68,52 @@ static uint64_t moving_bvh_words(const World *w) {
   return words;
 }
 
-static const char *moving_work_budget(const World *w,unsigned width,unsigned depth,unsigned *divisor_out) {
-  uint64_t total_cost=0,max_cost=0,work=0,draws=0;
+// Bound worst-case moving-mesh Rope-BVH work per single queue submission so
+// overlapping or high-leaf moving draws cannot trigger a GPU TDR timeout.
+// Cap both per-ray linear leaf/mesh work and per-dispatch worst-case triangle
+// tests (<= 128M) and total node+triangle ops (<= 256M), failing closed when
+// even the minimum 1-row, 1-spp dispatch exceeds budget.
+static const char *moving_work_budget(const World *w,unsigned width,unsigned depth,unsigned *paths_out) {
+  static const uint64_t MaxDispTris=134217728ull,MaxDispOps=268435456ull;
+  unsigned nmeshes=w->bank->ns/4u;
+  uint32_t *mesh_leaf=calloc(nmeshes ? nmeshes : 1u,sizeof *mesh_leaf);
+  if (!mesh_leaf) return "Vulkan moving budget allocation failed";
+  uint64_t draws=0,total_tris=0,total_ops=0,total_leaf=0;
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     if (!o->mask || !bs_vk_obj_moving(o)) continue;
+    if (o->mesh>=nmeshes) { free(mesh_leaf); return "Vulkan moving instance mesh out of range"; }
     const Mesh *m=w->bank->meshes+o->mesh;
-    uint64_t u=m->tree.used,tris=m->span.length/3u;
-    uint64_t cost=u>tris ? u : tris;
+    uint32_t leaf_max=mesh_leaf[o->mesh];
+    if (!leaf_max && m->tree.used && m->tree.nodes) {
+      for (unsigned k=0;k<m->tree.used;k++)
+        if (m->tree.nodes[k].count>leaf_max) leaf_max=m->tree.nodes[k].count;
+      mesh_leaf[o->mesh]=leaf_max ? leaf_max : 1u;
+    }
+    uint64_t tris=m->span.length/3u,u=m->tree.used;
     draws++;
-    total_cost+=cost;
-    if (cost>max_cost) max_cost=cost;
-    work+=1u+(cost+63u)/64u;
+    total_tris+=tris;
+    total_ops+=u+tris;
+    total_leaf+=leaf_max;
+    if (draws>1024u || total_leaf>4096u || total_tris>65536u || total_ops>131072u) {
+      free(mesh_leaf);
+      return "Vulkan moving instance complexity exceeds dispatch budget";
+    }
   }
-  uint64_t div=1u+work/64u;
-  uint64_t min_paths=(uint64_t)width*((uint64_t)depth+1u);
-  if (draws>4096u || max_cost>524288u || total_cost>2097152u ||
-      div>65536u || min_paths>1048576ull/div)
+  free(mesh_leaf);
+  uint64_t rays=(uint64_t)depth+1u;
+  uint64_t limit=1048576ull/((uint64_t)depth+1u);
+  if (total_tris) {
+    uint64_t by_tris=MaxDispTris/(rays*total_tris);
+    if (by_tris<limit) limit=by_tris;
+  }
+  if (total_ops) {
+    uint64_t by_ops=MaxDispOps/(rays*total_ops);
+    if (by_ops<limit) limit=by_ops;
+  }
+  if (limit<(uint64_t)width)
     return "Vulkan moving instance complexity exceeds dispatch budget";
-  if (divisor_out) *divisor_out=(unsigned)div;
+  if (paths_out) *paths_out=(unsigned)limit;
   return NULL;
 }
 
@@ -403,9 +430,8 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   // Bound the work per queue submission, not just per dispatch. Fences
   // throttle only when recycling command buffers. No pixels cross the bus
   // between sample batches, and the running sums retain Sobol order.
-  unsigned mov_div=1u;
-  if (bits&MovingOn) BS_CHECK(moving_work_budget(e->world,e->width,depth,&mov_div));
-  unsigned paths=1048576u/((depth+1u)*mov_div);
+  unsigned paths=1048576u/(depth+1u);
+  if (bits&MovingOn) BS_CHECK(moving_work_budget(e->world,e->width,depth,&paths));
   if (!paths) paths=1u;
   unsigned batch=paths/e->width;
   if (!batch) batch=1;

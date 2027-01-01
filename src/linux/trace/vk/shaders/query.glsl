@@ -59,11 +59,20 @@ bool triHitBehind(uint id,uint tri,Ray r) {
     if (!(abs(dn)>=1.e-30 && abs(dn)<1.e30 && abs(num)<1.e30)) return false;
     return num==0. || (num<0.)!=(dn<0.);
 }
+float prevRayT(float t) {
+    if (t<=1.1754944e-38) return 0.;
+    uint bits=floatBitsToUint(t);
+    return bits<=0x00800004u ? 0. : uintBitsToFloat(bits-4u);
+}
 float nextRayT(float t) {
-    return t<1.1754944e-38 ? 1.1754944e-38 : uintBitsToFloat(floatBitsToUint(t)+1u);
+    if (t<1.1754944e-38) return 1.1754944e-38;
+    uint bits=floatBitsToUint(t);
+    return bits>=0x7f7ffffeu ? 3.4028234e38 : uintBitsToFloat(bits+1u);
 }
 float cullRayT(float t) {
-    return t<1.1754944e-38 ? 1.1754944e-38 : uintBitsToFloat(floatBitsToUint(t)+4u);
+    if (t<1.1754944e-38) return 1.1754944e-38;
+    uint bits=floatBitsToUint(t);
+    return bits>=0x7f7ffffbu ? 3.4028234e38 : uintBitsToFloat(bits+4u);
 }
 // `precise` helpers live outside loops to emit SPIR-V NoContraction cleanly
 // on glslang 16 and prevent FMA contraction from inventing collinear residuals.
@@ -72,6 +81,42 @@ float wtDet2(float a,float b,float c,float d) {
     precise float p1=c*d;
     precise float r=p0-p1;
     return r;
+}
+vec2 wtTwoSum(float a,float b) {
+    precise float s=a+b;
+    precise float v=s-a;
+    precise float e=(a-(s-v))+(b-v);
+    return vec2(s,e);
+}
+vec2 wtTwoProd(float a,float b) {
+    precise float p=a*b;
+    precise float e=fma(a,b,-p);
+    return vec2(p,e);
+}
+vec2 wtDfMul(vec2 a,vec2 b) {
+    vec2 p=wtTwoProd(a.x,b.x);
+    precise float lo=p.y+(a.x*b.y+a.y*b.x);
+    return wtTwoSum(p.x,lo);
+}
+vec2 wtDfAdd(vec2 a,vec2 b) {
+    vec2 s=wtTwoSum(a.x,b.x);
+    vec2 t=wtTwoSum(a.y,b.y);
+    precise float c=s.y+t.x;
+    vec2 v=wtTwoSum(s.x,c);
+    precise float w=t.y+v.y;
+    return wtTwoSum(v.x,w);
+}
+bool wtCross2ZeroExact(float x0,float y0,float x1,float y1,float x2,float y2) {
+    vec2 dx1=wtTwoSum(x1,-x0),dy1=wtTwoSum(y1,-y0);
+    vec2 dx2=wtTwoSum(x2,-x0),dy2=wtTwoSum(y2,-y0);
+    vec2 p1=wtDfMul(dx1,dy2),p2=wtDfMul(dy1,dx2);
+    vec2 d=wtDfAdd(p1,-p2);
+    return d.x==0. && d.y==0.;
+}
+bool wtTriZeroExact(vec3 v0,vec3 v1,vec3 v2) {
+    return wtCross2ZeroExact(v0.x,v0.y,v1.x,v1.y,v2.x,v2.y) &&
+           wtCross2ZeroExact(v0.y,v0.z,v1.y,v1.z,v2.y,v2.z) &&
+           wtCross2ZeroExact(v0.z,v0.x,v1.z,v1.x,v2.z,v2.x);
 }
 vec3 wtCross(vec3 a,vec3 b) {
     return vec3(wtDet2(a.y,b.z,a.z,b.y),wtDet2(a.z,b.x,a.x,b.z),wtDet2(a.x,b.y,a.y,b.x));
@@ -86,12 +131,18 @@ float wtSum3(float a,float b,float c) {
     precise float abc=ab+c;
     return abc;
 }
-// Canonical endpoint order keeps shared edges strictly antisymmetric under FMA.
+// Canonical endpoint order keeps shared edges strictly antisymmetric under FMA,
+// with an exact 48-bit FMA residual fallback on float32 cancellation (matches CPU).
 float wtEdge(vec2 p,vec2 q) {
     if (all(equal(p,q))) return 0.;
     bool flip=(p.x>q.x) || (p.x==q.x && p.y>q.y);
     vec2 a=flip ? q : p,b=flip ? p : q;
     precise float e=wtDet2(a.x,b.y,a.y,b.x);
+    if (e==0.) {
+        vec2 p0=wtTwoProd(a.x,b.y),p1=wtTwoProd(a.y,b.x);
+        precise float lo=p0.y-p1.y;
+        e=lo;
+    }
     return flip ? -e : e;
 }
 // Plane-equation hit distance from the two shortest edges avoids cancellation
@@ -159,8 +210,11 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
             uint tri=indices[list+1u+j];
             uvec3 ix=corners(id,tri);
             vec3 v0=vertices[ix.x].a.xyz,v1=vertices[ix.y].a.xyz,v2=vertices[ix.z].a.xyz;
-            vec3 triN=wtCross(v1-v0,v2-v0);
+            vec3 e0=v1-v0,e1=v2-v0;
+            vec3 triN=wtCross(e0,e1);
             if (all(equal(triN,vec3(0.))) || any(isnan(triN)) || any(isinf(triN))) continue;
+            float n2=dot(triN,triN),ee=dot(e0,e0)*dot(e1,e1);
+            if (n2<=1.e-9*ee && wtTriZeroExact(v0,v1,v2)) continue;
             vec3 va=v0-o,vb=v1-o,vc=v2-o;
             vec2 pa=wtProj(va[kx],va[ky],va[kz],sx,sy);
             vec2 pb=wtProj(vb[kx],vb[ky],vb[kz],sx,sy);
@@ -200,46 +254,74 @@ float staticTriT(uint id,uint tri,Ray r,float fallback) {
     return (isnan(t) || isinf(t)) ? fallback : t;
 }
 Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,inout bool skipped) {
+    if (hasMoving) {
+        float qStart=start<=0. ? 0. : start;
+        float qEnd=cullRayT(end);
+        if (!(end>start && qEnd>=qStart)) return Hit(end,vec2(0),none,none);
+        rayQueryEXT query;
+        // Force all static triangles through the candidate loop without calling
+        // ConfirmIntersectionEXT so: (1) static blockers at exact t == end are
+        // never discarded by hardware tMax, and (2) all coincident static and
+        // moving draws at equal distance reach exact (t, id, tri) arbitration.
+        rayQueryInitializeEXT(query,scene,gl_RayFlagsNoOpaqueEXT,mask,r.o,qStart,r.d,qEnd);
+        float bestT=end;
+        vec2 bestUv=vec2(0);
+        uint bestId=none,bestTri=none;
+        bool bestExact=false;
+        float startSlack=cullRayT(start),endSlack=prevRayT(end);
+        while (rayQueryProceedEXT(query)) {
+            uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
+            if (rayQueryGetIntersectionTypeEXT(query,false)==gl_RayQueryCandidateIntersectionAABBEXT) {
+                if (bestId!=none && !bestExact) {
+                    bestT=staticTriT(bestId,bestTri,r,bestT);
+                    bestExact=true;
+                }
+                vec2 uv; uint tri;
+                if (movingHit(id,r,start,bestT,bestId,bestTri,skip,anyHit,skipped,uv,tri)) {
+                    bestUv=uv; bestExact=true;
+                    if (anyHit) { rayQueryTerminateEXT(query); break; }
+                    float cullT=cullRayT(bestT);
+                    float hwLim=rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT
+                                ? qEnd : rayQueryGetIntersectionTEXT(query,true);
+                    if (cullT>=qStart && cullT<hwLim) rayQueryGenerateIntersectionEXT(query,cullT);
+                }
+                continue;
+            }
+            float candT=rayQueryGetIntersectionTEXT(query,false);
+            if (candT>cullRayT(bestT)) continue;
+            uint tri=rayQueryGetIntersectionPrimitiveIndexEXT(query,false);
+            vec2 uv=rayQueryGetIntersectionBarycentricsEXT(query,false);
+            if (!covered(id,tri,uv,r)) continue;
+            bool needExact=(candT<=startSlack) || (candT>=endSlack) ||
+                           (bestId!=none && candT>=prevRayT(bestT));
+            float hitT=candT;
+            if (needExact) {
+                if (bestId!=none && !bestExact) {
+                    bestT=staticTriT(bestId,bestTri,r,bestT);
+                    bestExact=true;
+                }
+                hitT=staticTriT(id,tri,r,candT);
+                if (!(hitT>start && hitT<=bestT)) continue;
+                if (!hitWins(hitT,id,tri,bestT,bestId,bestTri)) continue;
+            }
+            if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
+                skipped=true;
+                continue;
+            }
+            bestT=hitT; bestUv=uv; bestId=id; bestTri=tri; bestExact=needExact;
+            if (anyHit) { rayQueryTerminateEXT(query); break; }
+        }
+        if (bestId==none) return Hit(end,vec2(0),none,none);
+        return Hit(bestT,bestUv,bestId,bestTri);
+    }
     float qStart=start<=0. ? 1.e-30 : nextRayT(start);
     if (!(end>=qStart)) return Hit(end,vec2(0),none,none);
     rayQueryEXT query;
     uint flags=anyHit ? gl_RayFlagsTerminateOnFirstHitEXT : 0u;
     if (skip!=0u) flags|=gl_RayFlagsNoOpaqueEXT;
     rayQueryInitializeEXT(query,scene,flags,mask,r.o,qStart,r.d,end);
-    float movT=end;
-    vec2 movUv=vec2(0);
-    uint movId=none,movTri=none;
     while (rayQueryProceedEXT(query)) {
         uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
-        if (hasMoving && rayQueryGetIntersectionTypeEXT(query,false)==gl_RayQueryCandidateIntersectionAABBEXT) {
-            bool hasHwTri=rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionTriangleEXT;
-            float curT=movT;
-            uint winId=movId,winTri=movTri;
-            if (hasHwTri) {
-                uint hwId=rayQueryGetIntersectionInstanceCustomIndexEXT(query,true);
-                uint hwTri=rayQueryGetIntersectionPrimitiveIndexEXT(query,true);
-                float hwT=staticTriT(hwId,hwTri,r,rayQueryGetIntersectionTEXT(query,true));
-                if (hwT>start && hwT<=end && hitWins(hwT,hwId,hwTri,curT,winId,winTri)) {
-                    curT=hwT; winId=hwId; winTri=hwTri;
-                }
-            }
-            vec2 uv; uint tri;
-            if (movingHit(id,r,start,curT,winId,winTri,skip,anyHit,skipped,uv,tri)) {
-                movT=curT; movUv=uv; movId=id; movTri=tri;
-                if (anyHit) {
-                    if (movT>=qStart && movT<end) rayQueryGenerateIntersectionEXT(query,movT);
-                    else rayQueryTerminateEXT(query);
-                    break;
-                }
-                // Keep hardware culling tight while leaving a small ULP margin so coplanar
-                // static triangles still reach final exact plane-distance tie arbitration.
-                float cullT=cullRayT(movT);
-                float hwLim=rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT
-                            ? end : rayQueryGetIntersectionTEXT(query,true);
-                if (cullT>=qStart && cullT<hwLim) rayQueryGenerateIntersectionEXT(query,cullT);
-            }
-            continue;
-        }
         if (!covered(id,rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
                      rayQueryGetIntersectionBarycentricsEXT(query,false),r)) continue;
         if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
@@ -248,19 +330,8 @@ Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,ino
         }
         rayQueryConfirmIntersectionEXT(query);
     }
-    uint hitType=rayQueryGetIntersectionTypeEXT(query,true);
-    bool hasTri=hitType==gl_RayQueryCommittedIntersectionTriangleEXT;
-    if (hasMoving && movId!=none) {
-        if (hasTri) {
-            uint hwId=rayQueryGetIntersectionInstanceCustomIndexEXT(query,true);
-            uint hwTri=rayQueryGetIntersectionPrimitiveIndexEXT(query,true);
-            float hwT=staticTriT(hwId,hwTri,r,rayQueryGetIntersectionTEXT(query,true));
-            if (hwT>start && hwT<=end && !hitWins(movT,movId,movTri,hwT,hwId,hwTri))
-                return Hit(hwT,rayQueryGetIntersectionBarycentricsEXT(query,true),hwId,hwTri);
-        }
-        return Hit(movT,movUv,movId,movTri);
-    }
-    if (!hasTri) return Hit(end,vec2(0),none,none);
+    if (rayQueryGetIntersectionTypeEXT(query,true)!=gl_RayQueryCommittedIntersectionTriangleEXT)
+        return Hit(end,vec2(0),none,none);
     float hwT=rayQueryGetIntersectionTEXT(query,true);
     if (!(hwT>start && hwT<=end)) return Hit(end,vec2(0),none,none);
     return Hit(hwT,rayQueryGetIntersectionBarycentricsEXT(query,true),

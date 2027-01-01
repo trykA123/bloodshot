@@ -35,8 +35,41 @@ static const char *upload(Vulkan *v,Buffer *src,Buffer *dst,const void *p,size_t
 
 typedef struct {
   uint32_t *words;
+  const float *verts;
+  const uint32_t *idx;
+  Span span;
   uint32_t node_off,leaf_off,end_nodes;
 } RopeEmit;
+
+// Shewchuk exact expansion addition (two-sum) over exact double products of
+// float32 coordinates. Every product of two finite float32 values has <= 48
+// significand bits and exponent in [-90, +77], so all 6 products are exact in
+// IEEE-754 double and the expansion sum is zero iff exact rational area is 0.
+static int grow_exp_d(double *e,int n,double b) {
+  int j=0;
+  for (int i=0;i<n;i++) {
+    double a=e[i],s=b+a,bv=s-b,av=s-bv,err=(b-av)+(a-bv);
+    if (err!=0.0) e[j++]=err;
+    b=s;
+  }
+  if (b!=0.0) e[j++]=b;
+  return j;
+}
+
+static bool cross2_zero_exact(double x0,double y0,double x1,double y1,double x2,double y2) {
+  double terms[6]={x1*y2,-y1*x2,x2*y0,-y2*x0,x0*y1,-y0*x1};
+  double exp[6];
+  int n=0;
+  for (int i=0;i<6;i++) n=grow_exp_d(exp,n,terms[i]);
+  return n==0;
+}
+
+static bool tri_zero_area_exact(V v0,V v1,V v2) {
+  if (!finite3(v0) || !finite3(v1) || !finite3(v2)) return true;
+  return cross2_zero_exact(v0.x,v0.y,v1.x,v1.y,v2.x,v2.y) &&
+         cross2_zero_exact(v0.y,v0.z,v1.y,v1.z,v2.y,v2.z) &&
+         cross2_zero_exact(v0.z,v0.x,v1.z,v1.x,v2.z,v2.x);
+}
 
 static void emit_rope(RopeEmit *e,const Tree *tree,uint32_t i) {
   Node n=tree->nodes[i];
@@ -47,9 +80,19 @@ static void emit_rope(RopeEmit *e,const Tree *tree,uint32_t i) {
   memcpy(dst+4,n.y,12);
   if (n.count) {
     dst[3]=e->leaf_off;
-    e->words[e->leaf_off++]=n.count;
-    for (uint32_t k=0;k<n.count;k++)
-      e->words[e->leaf_off++]=tree->order[n.start+k];
+    uint32_t cnt_pos=e->leaf_off++;
+    uint32_t kept=0;
+    for (uint32_t k=0;k<n.count;k++) {
+      uint32_t tri=tree->order[n.start+k];
+      const uint32_t *ix=e->idx+e->span.index+3ull*tri;
+      V v0=load3(e->verts+8ull*(e->span.start+ix[0]));
+      V v1=load3(e->verts+8ull*(e->span.start+ix[1]));
+      V v2=load3(e->verts+8ull*(e->span.start+ix[2]));
+      if (tri_zero_area_exact(v0,v1,v2)) continue;
+      e->words[e->leaf_off++]=tri;
+      kept++;
+    }
+    e->words[cnt_pos]=kept;
   } else {
     dst[3]=UINT32_MAX;
     emit_rope(e,tree,n.start);
@@ -137,15 +180,19 @@ static const char *bank(Vulkan *v,const World *w,uint64_t owner) {
       if (!pack[i]) { g->meshes[i].bvh_root=0; continue; }
       const Mesh *mesh=b->meshes+i;
       uint32_t nodes_end=off+8u*mesh->tree.used;
-      RopeEmit re={.words=words,.node_off=off,.leaf_off=nodes_end,.end_nodes=nodes_end};
+      RopeEmit re={.words=words,.verts=b->vertices,.idx=b->indices,.span=mesh->span,
+                   .node_off=off,.leaf_off=nodes_end,.end_nodes=nodes_end};
       emit_rope(&re,&mesh->tree,0);
       g->meshes[i].bvh_root=off;
       off=re.leaf_off;
     }
     size_t copy_off=full_idx ? 0 : 4ull*b->ni;
-    VkBufferCopy copy={copy_off,copy_off,4ull*total-copy_off};
-    v->fn.CmdCopyBuffer(v->cmd,g->indexCopy.handle,g->indices.handle,1,&copy);
-    uploaded=true;
+    size_t copy_end=4ull*off;
+    if (copy_end>copy_off) {
+      VkBufferCopy copy={copy_off,copy_off,copy_end-copy_off};
+      v->fn.CmdCopyBuffer(v->cmd,g->indexCopy.handle,g->indices.handle,1,&copy);
+      uploaded=true;
+    }
   } else if (all) {
     err=upload(v,&g->indexCopy,&g->indices,b->indices,0,4ull*b->ni);
     if (err) { free(pack); return err; }
@@ -157,13 +204,86 @@ static const char *bank(Vulkan *v,const World *w,uint64_t owner) {
   return NULL;
 }
 
-static bool pose_arith_ok(Pose p) {
-  if (!finite3(p.b.x) || !finite3(p.b.y) || !finite3(p.b.z) || !finite3(p.o)) return false;
-  V k=cross(p.b.y,p.b.z),l=cross(p.b.z,p.b.x),m=cross(p.b.x,p.b.y);
-  float det=dot(p.b.x,k);
-  if (!finite3(k) || !finite3(l) || !finite3(m) || !isfinite(det) || fabsf(det)<=1.e-30f) return false;
-  float inv=1.f/det;
-  return isfinite(inv) && finite3(k*inv) && finite3(l*inv) && finite3(m*inv);
+static double det3_seg_d(const double x[3],const double y[3],const double z[3]) {
+  return x[0]*(y[1]*z[2]-y[2]*z[1])+x[1]*(y[2]*z[0]-y[0]*z[2])+x[2]*(y[0]*z[1]-y[1]*z[0]);
+}
+
+// Bound every float32 intermediate in poseAt() across the entire continuous
+// interval u in [0, 1] (lerp, cross products, determinant partial sums,
+// 1/det, and adjugate*inv_det), plus exact cubic minimum |det(A + u*D)|.
+static bool segment_pose_safe(Pose p0,Pose p1) {
+  static const double SafeMax=1.7e38;
+  if (!finite3(p0.b.x) || !finite3(p0.b.y) || !finite3(p0.b.z) || !finite3(p0.o) ||
+      !finite3(p1.b.x) || !finite3(p1.b.y) || !finite3(p1.b.z) || !finite3(p1.o))
+    return false;
+  double a[3][3],b[3][3],d[3][3],m[3][3];
+  const V c0[3]={p0.b.x,p0.b.y,p0.b.z},c1[3]={p1.b.x,p1.b.y,p1.b.z};
+  for (int k=0;k<3;k++) {
+    double o0=p0.o[k],o1=p1.o[k],od=o1-o0;
+    if (!isfinite(od) || fabs(o0)>SafeMax || fabs(o1)>SafeMax || fabs(od)>SafeMax) return false;
+    for (int r=0;r<3;r++) {
+      a[k][r]=c0[k][r]; b[k][r]=c1[k][r]; d[k][r]=b[k][r]-a[k][r];
+      double mx=fabs(a[k][r])>fabs(b[k][r]) ? fabs(a[k][r]) : fabs(b[k][r]);
+      if (!isfinite(d[k][r]) || mx>SafeMax || fabs(d[k][r])>SafeMax) return false;
+      m[k][r]=mx;
+    }
+  }
+  double kv[3]={m[1][1]*m[2][2]+m[1][2]*m[2][1],
+                m[1][2]*m[2][0]+m[1][0]*m[2][2],
+                m[1][0]*m[2][1]+m[1][1]*m[2][0]};
+  double lv[3]={m[2][1]*m[0][2]+m[2][2]*m[0][1],
+                m[2][2]*m[0][0]+m[2][0]*m[0][2],
+                m[2][0]*m[0][1]+m[2][1]*m[0][0]};
+  double nv[3]={m[0][1]*m[1][2]+m[0][2]*m[1][1],
+                m[0][2]*m[1][0]+m[0][0]*m[1][2],
+                m[0][0]*m[1][1]+m[0][1]*m[1][0]};
+  double cmax=0.0;
+  for (int r=0;r<3;r++) {
+    if (kv[r]>cmax) cmax=kv[r];
+    if (lv[r]>cmax) cmax=lv[r];
+    if (nv[r]>cmax) cmax=nv[r];
+  }
+  double dmax=m[0][0]*kv[0]+m[0][1]*kv[1]+m[0][2]*kv[2];
+  if (!isfinite(cmax) || cmax>SafeMax || !isfinite(dmax) || dmax>SafeMax) return false;
+  double f=det3_seg_d(a[0],a[1],a[2]),end=det3_seg_d(b[0],b[1],b[2]);
+  if (!isfinite(f) || !isfinite(end) || f*end<=0.0) return false;
+  double dmin=fabs(f)<fabs(end) ? fabs(f) : fabs(end);
+  double r3=det3_seg_d(d[0],d[1],d[2]);
+  double p=det3_seg_d(d[0],a[1],a[2])+det3_seg_d(a[0],d[1],a[2])+det3_seg_d(a[0],a[1],d[2]);
+  double q=end-f-r3-p;
+  double roots[2];
+  int nroots=0;
+  if (fabs(r3)>1.e-18) {
+    double disc=q*q-3.0*r3*p;
+    if (disc>=0.0) {
+      double s=sqrt(disc);
+      roots[nroots++]=(-q-s)/(3.0*r3);
+      roots[nroots++]=(-q+s)/(3.0*r3);
+    }
+  } else if (fabs(q)>1.e-18) {
+    roots[nroots++]=-p/(2.0*q);
+  }
+  for (int i=0;i<nroots;i++) {
+    double u=roots[i];
+    if (u>0.0 && u<1.0) {
+      double val=f+u*(p+u*(q+u*r3));
+      if (!isfinite(val) || val*f<=0.0) return false;
+      if (fabs(val)<dmin) dmin=fabs(val);
+    }
+  }
+  if (!(dmin>1.e-29)) return false;
+  double inv=1.0/dmin;
+  return isfinite(inv) && inv<=SafeMax && isfinite(cmax*inv) && cmax*inv<=SafeMax;
+}
+
+static bool col_dot_safe(Axes b) {
+  static const double SafeMax=1.7e38;
+  const V c[3]={b.x,b.y,b.z};
+  for (int k=0;k<3;k++) {
+    double n2=(double)c[k].x*c[k].x+(double)c[k].y*c[k].y+(double)c[k].z*c[k].z;
+    if (!isfinite(n2) || n2>SafeMax) return false;
+  }
+  return true;
 }
 
 bool bs_vk_moving_pose_safe(const Object *o) {
@@ -171,28 +291,22 @@ bool bs_vk_moving_pose_safe(const Object *o) {
   if (o->m.finish.w==BS_DRAW_MIST)
     return finite3(o->dual.x) && finite3(o->dual.y) && finite3(o->dual.z);
   if (o->m.close_origin.w==BS_MOTION_SRT) {
-    if (!srt_valid(o->open.b,o->close.b)) return false;
+    if (!srt_valid(o->open.b,o->close.b) || !col_dot_safe(o->open.b) || !col_dot_safe(o->close.b))
+      return false;
     Pose prev=srt_pose_key(o->open,o->close,0.f);
-    if (!pose_arith_ok(prev)) return false;
     for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
       Pose cur=srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1));
-      if (!pose_arith_ok(cur)) return false;
-      if (!finite3(cur.b.x-prev.b.x) || !finite3(cur.b.y-prev.b.y) || !finite3(cur.b.z-prev.b.z))
-        return false;
-      if (!pose_arith_ok(interpolate(prev,cur,.5f))) return false;
+      if (!segment_pose_safe(prev,cur)) return false;
       prev=cur;
     }
     return true;
   }
-  if (!finite3(o->close.b.x-o->open.b.x) || !finite3(o->close.b.y-o->open.b.y) ||
-      !finite3(o->close.b.z-o->open.b.z))
-    return false;
-  if (!pose_arith_ok(o->open) || !pose_arith_ok(o->close) ||
-      !pose_arith_ok(interpolate(o->open,o->close,.5f)))
-    return false;
+  if (!segment_pose_safe(o->open,o->close)) return false;
   if (o->m.close_origin.w==BS_MOTION_ROLLING) {
-    V d=o->close.o-o->open.o;
-    if (!isfinite(d.x*d.x+d.z*d.z) || !isfinite(dot(o->open.b.x,o->open.b.x))) return false;
+    double dx=(double)o->close.o.x-(double)o->open.o.x;
+    double dz=(double)o->close.o.z-(double)o->open.o.z;
+    double len2=dx*dx+dz*dz;
+    if (!isfinite(len2) || len2>1.7e38 || !col_dot_safe(o->open.b)) return false;
   }
   return true;
 }

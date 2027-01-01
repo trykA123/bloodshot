@@ -267,10 +267,28 @@ priv fn vk_moving_render_cases(dir: str, mode: str)
     s9_miss.point_light(panel, PointLight3D { position: v3(0.0, 0.0, light_z), intensity: v3(12.0, 12.0, 12.0), softening2: 0.0025 })
     save_parity_case(dir, mode, "moving_exact_end_miss", g, s9_miss, 4u32, 4u32)?
 
-    // 10. Equal-distance coplanar tie-breaking: lowest draw index must win (moving vs static, static vs moving, moving vs moving).
+    // 9b. Static blocker at exact t == end vs t > end inside a MovingOn scene.
+    let s9s_hit = Scene3D {}
+    s9s_hit.begin(cam_bnd, Trace3D { sample_key: .Some(1210u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) })
+    s9s_hit.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(1.0, 1.0, 1.0), roughness: 1.0, base_ior: 1.0 })
+    s9s_hit.instance(panel, Transform3D.at(v3(0.0, 0.0, hit_z)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.2, 0.2, 0.2), roughness: 1.0 })
+    s9s_hit.moving_instance(ball, Transform3D.at(v3(8.0, 0.0, 0.0)), Transform3D.at(v3(8.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 0.5 })
+    s9s_hit.point_light(panel, PointLight3D { position: v3(0.0, 0.0, light_z), intensity: v3(12.0, 12.0, 12.0), softening2: 0.0025 })
+    save_parity_case(dir, mode, "moving_static_exact_end_hit", g, s9s_hit, 4u32, 4u32)?
+
+    let s9s_miss = Scene3D {}
+    s9s_miss.begin(cam_bnd, Trace3D { sample_key: .Some(1210u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) })
+    s9s_miss.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(1.0, 1.0, 1.0), roughness: 1.0, base_ior: 1.0 })
+    s9s_miss.instance(panel, Transform3D.at(v3(0.0, 0.0, miss_z)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.2, 0.2, 0.2), roughness: 1.0 })
+    s9s_miss.moving_instance(ball, Transform3D.at(v3(8.0, 0.0, 0.0)), Transform3D.at(v3(8.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 0.5 })
+    s9s_miss.point_light(panel, PointLight3D { position: v3(0.0, 0.0, light_z), intensity: v3(12.0, 12.0, 12.0), softening2: 0.0025 })
+    save_parity_case(dir, mode, "moving_static_exact_end_miss", g, s9s_miss, 4u32, 4u32)?
+
+    // 10. Equal-distance coplanar tie-breaking: lowest draw index must win (2-way and 3-way with two static draws + moving).
     let cam_tie = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 2.0 }
     let tie_trace = Trace3D { sample_key: .Some(1211u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) }
     let red_emit = Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(1.0, 0.0, 0.0) }
+    let green_emit = Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(0.0, 1.0, 0.0) }
     let blue_emit = Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(0.0, 0.0, 1.0) }
     let p_stat = Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(4.0, 4.0, 1.0)
     let p_mov_a = Transform3D.at(v3(-0.05, 0.0, 0.0)).scaled(4.0, 4.0, 1.0)
@@ -293,6 +311,28 @@ priv fn vk_moving_render_cases(dir: str, mode: str)
     s10c.moving_instance(panel, p_mov_a, p_mov_b, red_emit)
     s10c.moving_instance(panel, p_mov_b, p_mov_a, blue_emit)
     save_parity_case(dir, mode, "moving_tie_mov_mov", g, s10c, 8u32, 8u32)?
+
+    // 3-way coplanar ties with TWO coincident static draws + 1 moving draw.
+    let s10d = Scene3D {}
+    s10d.begin(cam_tie, tie_trace)
+    s10d.instance(panel, p_stat, red_emit)
+    s10d.instance(panel, p_stat, green_emit)
+    s10d.moving_instance(panel, p_mov_a, p_mov_b, blue_emit)
+    save_parity_case(dir, mode, "moving_tie_3way_ssm", g, s10d, 8u32, 8u32)?
+
+    let s10e = Scene3D {}
+    s10e.begin(cam_tie, tie_trace)
+    s10e.instance(panel, p_stat, red_emit)
+    s10e.moving_instance(panel, p_mov_a, p_mov_b, blue_emit)
+    s10e.instance(panel, p_stat, green_emit)
+    save_parity_case(dir, mode, "moving_tie_3way_sms", g, s10e, 8u32, 8u32)?
+
+    let s10f = Scene3D {}
+    s10f.begin(cam_tie, tie_trace)
+    s10f.moving_instance(panel, p_mov_a, p_mov_b, red_emit)
+    s10f.instance(panel, p_stat, green_emit)
+    s10f.instance(panel, p_stat, blue_emit)
+    save_parity_case(dir, mode, "moving_tie_3way_mss", g, s10f, 8u32, 8u32)?
 
     // 11. Same-owner bank growth & Rope-BVH repack across consecutive frames on the shared Scene sensor.
     let g_grow = Geometry3D {}
@@ -367,7 +407,9 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
             "moving_mist", "moving_glass_regolith", "moving_transfusion_bead",
             "moving_optical_shell", "moving_degenerate_tri",
             "moving_exact_end_hit", "moving_exact_end_miss",
+            "moving_static_exact_end_hit", "moving_static_exact_end_miss",
             "moving_tie_mov_wins", "moving_tie_stat_wins", "moving_tie_mov_mov",
+            "moving_tie_3way_ssm", "moving_tie_3way_sms", "moving_tie_3way_mss",
             "moving_repack_f2", "moving_repack_f3",
         ] {
             let bits = parse_vulkan_variant(vk_log, name) ?? 0u32
@@ -392,16 +434,53 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
         let deg_mean = openpbr_mean(read_le_floats("${dir}/vulkan_moving_degenerate_tri.bin")?)
         assert deg_mean.x < 1.0e-5 && deg_mean.y > 0.99
 
-        // Boundary hit at exact t == end must occlude (dark); t > end must miss (lit).
+        // Boundary hit at exact t == end must occlude (dark); t > end must miss (lit), for BOTH moving and static blockers.
         let bnd_hit = openpbr_mean(read_le_floats("${dir}/vulkan_moving_exact_end_hit.bin")?)
         let bnd_miss = openpbr_mean(read_le_floats("${dir}/vulkan_moving_exact_end_miss.bin")?)
         assert bnd_hit.x < 1.0e-5 && bnd_miss.x > 1.0
+        let sbnd_hit = openpbr_mean(read_le_floats("${dir}/vulkan_moving_static_exact_end_hit.bin")?)
+        let sbnd_miss = openpbr_mean(read_le_floats("${dir}/vulkan_moving_static_exact_end_miss.bin")?)
+        assert sbnd_hit.x < 1.0e-5 && sbnd_miss.x > 1.0
 
-        // Equal-distance coplanar ties: draw 0 (red) must win in all 3 moving/static combinations.
-        for tie_name in ["moving_tie_mov_wins", "moving_tie_stat_wins", "moving_tie_mov_mov"] {
+        // Equal-distance coplanar ties: draw 0 (red) must win in all 2-way and 3-way moving/static combinations.
+        for tie_name in [
+            "moving_tie_mov_wins", "moving_tie_stat_wins", "moving_tie_mov_mov",
+            "moving_tie_3way_ssm", "moving_tie_3way_sms", "moving_tie_3way_mss",
+        ] {
             let tm = openpbr_mean(read_le_floats("${dir}/vulkan_${tie_name}.bin")?)
-            assert tm.x > 0.99 && tm.z < 1.0e-5
+            assert tm.x > 0.99 && tm.y < 1.0e-5 && tm.z < 1.0e-5
         }
+
+        // Exact collinear float32 subtraction-rounding counterexample (Codex R3):
+        // a=(-11748846,-15136287)*2^-24, b=(1551388,1998686)*2^-24, c=(11729666,15111577)*2^-24,
+        // ray origin o=(350446.125,451487)*2^-24 along -Z. Exact area is 0; Vulkan MUST produce 0 false hits.
+        let g_col = Geometry3D {}
+        let p_col = g_col.add(Mesh3D.panel())
+        let sc: f32 = 1.0f32 / 16777216.0f32
+        let col_mesh = Mesh3D {}
+        let cz = v3(0.0, 0.0, 1.0)
+        col_mesh.vertex(v3(-11748846.0f32 * sc, -15136287.0f32 * sc, 0.0), cz, 0.0, 0.0)
+        col_mesh.vertex(v3(1551388.0f32 * sc, 1998686.0f32 * sc, 0.0), cz, 0.5, 0.5)
+        col_mesh.vertex(v3(11729666.0f32 * sc, 15111577.0f32 * sc, 0.0), cz, 1.0, 1.0)
+        col_mesh.triangle(0, 1, 2)
+        let col_id = g_col.add(move col_mesh)
+        let ox: f32 = 350446.125f32 * sc
+        let oy: f32 = 451487.0f32 * sc
+        let s_col = Scene3D {}
+        s_col.begin(
+            Camera3D { eye: v3(ox, oy, 1.0), target: v3(ox, oy, 0.0), focus_distance: 1.0, fov_y_deg: 0.001 },
+            Trace3D { sample_key: .Some(1215u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+        )
+        s_col.moving_instance(
+            col_id,
+            Transform3D.at(v3(0.0, 0.0, 0.0)),
+            Transform3D.at(v3(0.0, 0.0, 1.0e-7f32)),
+            Material3D { albedo: v3(1.0, 0.0, 0.0), emission: v3(2.0, 0.0, 0.0) },
+        )
+        s_col.instance(p_col, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(6.0, 6.0, 1.0), Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(0.0, 1.0, 0.0) })
+        let col_img = trace_size(g_col, s_col, 4u32, 4u32)?
+        let col_mean = openpbr_mean(col_img)
+        assert col_mean.x < 1.0e-5 && col_mean.y > 0.99
 
         // Fail-closed validation checks on unsupported/invalid moving scenes.
         let gr = Geometry3D {}
@@ -505,6 +584,53 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
             Error { kind: _, detail } => detail.contains("bounds exceed float32 range")
         }
         assert scale_rej
+
+        // Interior-shutter affine determinant overflow (endpoints & t=0.5 finite, overflows float32 near t=1/3).
+        let sinterior = Scene3D {}
+        sinterior.begin(rcam, rtr)
+        sinterior.moving_instance(
+            rb,
+            Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(1.0e11f32, 1.34e13f32, 1.34e13f32),
+            Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(1.34e13f32, 1.0e11f32, 1.0e11f32),
+            Material3D {},
+        )
+        let interior_rej = try {
+            let _ = trace_size(gr, sinterior, 4u32, 4u32)?
+            false
+        } catch {
+            Error { kind: _, detail } => detail.contains("bounds exceed float32 range")
+        }
+        assert interior_rej
+
+        // Moving-work TDR dispatch budget rejection (both per-ray triangle cap and per-dispatch width cap).
+        let rb_hi = gr.add(Mesh3D.sphere(0.4, 4))
+        let sbud_ray = Scene3D {}
+        sbud_ray.begin(rcam, rtr)
+        for k in 0..14 {
+            let ox_k = (k.to_f32() - 6.5f32) * 0.1f32
+            sbud_ray.moving_instance(rb_hi, Transform3D.at(v3(ox_k, 0.0, 0.0)), Transform3D.at(v3(ox_k + 0.05f32, 0.0, 0.0)), Material3D {})
+        }
+        let bud_ray_rej = try {
+            let _ = trace_size(gr, sbud_ray, 4u32, 4u32)?
+            false
+        } catch {
+            Error { kind: _, detail } => detail.contains("exceeds dispatch budget")
+        }
+        assert bud_ray_rej
+
+        let sbud_disp = Scene3D {}
+        sbud_disp.begin(rcam, Trace3D { sample_key: .Some(1299u64), spp: 1u32, bounces: 4u32, denoise_passes: 0u32 })
+        for k in 0..6 {
+            let ox_k = (k.to_f32() - 2.5f32) * 0.1f32
+            sbud_disp.moving_instance(rb_hi, Transform3D.at(v3(ox_k, 0.0, 0.0)), Transform3D.at(v3(ox_k + 0.05f32, 0.0, 0.0)), Material3D {})
+        }
+        let bud_disp_rej = try {
+            let _ = trace_size(gr, sbud_disp, 1024u32, 4u32)?
+            false
+        } catch {
+            Error { kind: _, detail } => detail.contains("exceeds dispatch budget")
+        }
+        assert bud_disp_rej
 
         // Confirm deforming shutter_mesh still fails closed on Vulkan.
         let gd = Geometry3D {}
