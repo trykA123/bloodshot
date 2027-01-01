@@ -156,6 +156,7 @@ const char *bs_vk_device(Vulkan *v,bool force);
 bool bs_vk_wait_idle(Vulkan *v);
 bool bs_vk_close(Vulkan *v);
 bool bs_vk_moving_pose_safe(const Object *o);
+bool bs_vk_moving_mesh_safe(const World *w);
 bool bs_vk_moving_proxy_box(const World *w,const Object *o,float bmin_out[3],float ext_out[3]);
 const char *bs_vk_begin(Vulkan *v);
 const char *bs_vk_submit(Vulkan *v);

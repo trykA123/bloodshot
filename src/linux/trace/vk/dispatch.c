@@ -153,23 +153,16 @@ static bool budget_fits(uint64_t queries,uint64_t tris,uint64_t ops,unsigned dep
   return true;
 }
 
-// Bound worst-case moving-mesh Rope-BVH and shader-inspected static candidate
-// work per single queue submission so overlapping draws cannot trigger a TDR.
-// Moving draws are capped at 256 (deduplicated per query via a 256-bit mask).
-// Small static scenes (<= 4096 tris) use exactStatic (charging all static tris);
-// larger static scenes keep opaque static triangles on fixed-function hardware
-// and charge 9x non-opaque (cutout or skip-group) static tris for retry passes.
+// Bound worst-case moving-mesh Rope-BVH and static candidate work per single
+// queue submission in unified exactStatic traversal (with NO_DUPLICATE_ANY_HIT
+// on static BLASes and 256-bit per-query AABB deduplication on moving draws).
+// Fail closed to CPU if the combined scene exceeds <= 128M tris / <= 256M ops.
 static const char *moving_work_budget(const World *w,unsigned width,unsigned depth,unsigned bits,
-                                      unsigned *paths_out,bool *exact_static_out) {
+                                      unsigned *paths_out) {
   unsigned nmeshes=w->bank->ns/4u;
   uint32_t *mesh_leaf=calloc(nmeshes ? nmeshes : 1u,sizeof *mesh_leaf);
   if (!mesh_leaf) return "Vulkan moving budget allocation failed";
-  bool has_skip_light=false;
-  for (unsigned j=0;j<w->count;j++) {
-    const Material *m=&w->objects[j].m;
-    if (m->finish.w>0.f && pt_lamp_ignore(m)) { has_skip_light=true; break; }
-  }
-  uint64_t draws=0,mov_tris=0,mov_ops=0,total_leaf=0,stat_all=0,stat_nonopaque=0;
+  uint64_t draws=0,mov_tris=0,mov_ops=0,total_leaf=0,stat_all=0;
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     if (!o->mask) continue;
@@ -178,7 +171,6 @@ static const char *moving_work_budget(const World *w,unsigned width,unsigned dep
     uint64_t tris=m->span.length/3u;
     if (!bs_vk_obj_moving(o)) {
       stat_all+=tris;
-      if (has_skip_light || pt_alpha_binding(&o->m)!=0.f) stat_nonopaque+=tris;
       continue;
     }
     uint32_t leaf_max=mesh_leaf[o->mesh];
@@ -200,18 +192,10 @@ static const char *moving_work_budget(const World *w,unsigned width,unsigned dep
   uint64_t queries=queries_per_sample(w,depth,bits);
   uint64_t min_tile=width<64u ? (uint64_t)width : 64ull;
   uint64_t limit=0;
-  bool exact_static=false;
-  if (stat_all<=4096u &&
-      budget_fits(queries,mov_tris+stat_all,mov_ops+stat_all,depth,min_tile,&limit)) {
-    exact_static=true;
-  } else {
-    uint64_t stat_charge=stat_nonopaque<=UINT64_MAX/9u ? 9u*stat_nonopaque : UINT64_MAX;
-    if (stat_charge>65536u ||
-        !budget_fits(queries,mov_tris+stat_charge,mov_ops+stat_charge,depth,min_tile,&limit))
-      return "Vulkan moving instance complexity exceeds dispatch budget";
-  }
+  if (stat_all>65536u ||
+      !budget_fits(queries,mov_tris+stat_all,mov_ops+stat_all,depth,min_tile,&limit))
+    return "Vulkan moving instance complexity exceeds dispatch budget";
   if (paths_out) *paths_out=(unsigned)limit;
-  if (exact_static_out) *exact_static_out=exact_static;
   return NULL;
 }
 
@@ -321,8 +305,11 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // the exposure/scene (optional AOV planes, 16-word Fog/Air3D/env prefix, and
   // stellar meter / limb budget).
   if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn|RockOn;
-  if (key&MovingOn)
-    BS_CHECK(moving_work_budget(w,e->width,(unsigned)c[BS_CAM_BOUNCES],key,NULL,NULL));
+  if (key&MovingOn) {
+    if (!bs_vk_moving_mesh_safe(w))
+      return "Vulkan moving instance bounds exceed float32 range";
+    BS_CHECK(moving_work_budget(w,e->width,(unsigned)c[BS_CAM_BOUNCES],key,NULL));
+  }
   *bits=key;
   return NULL;
 }
@@ -343,7 +330,7 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
     uint64_t bvh=moving_bvh_words(w);
     if (bvh==UINT64_MAX || bvh>limit/4 || (uint64_t)w->bank->ni+bvh>limit/4 || (uint64_t)w->bank->ni+bvh>=UINT32_MAX)
       return "Vulkan scene exceeds storage buffer range";
-    BS_CHECK(moving_work_budget(w,e->width,(unsigned)w->c[BS_CAM_BOUNCES],bits,NULL,NULL));
+    BS_CHECK(moving_work_budget(w,e->width,(unsigned)w->c[BS_CAM_BOUNCES],bits,NULL));
   }
   size_t sky=w->dome ? (size_t)w->dome->width*w->dome->height : 0;
   if (BS_MAP_PLANES*2*w->maps->used+sky+1>limit/sizeof(V4))
@@ -370,7 +357,7 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
   return NULL;
 }
 
-static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_bytes,unsigned bits,bool exact_static) {
+static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_bytes,unsigned bits) {
   const World *w=e->world;
   if (!v->tables.handle) {
     // Matches std430 Tables { uint net[65536]; vec2 energy[39200]; float fuzz[3072]; }.
@@ -410,7 +397,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   size_t mov_bytes=has_mov ? (((size_t)w->count*8u+15u)&~(size_t)15u) : 0u;
   size_t cam_bytes=sizeof(Batch)+tail+fa_bytes+ext_bytes+mov_bytes;
   Batch b={.width=e->width,.height=e->height,.top=has_mov ? (uint32_t)((tail+fa_bytes+ext_bytes)/4) : 0u,
-    .mode=e->control|(e->guide ? 0x80000000u : 0u)|(exact_static ? 0x40000000u : 0u),.count=max_samples(w),
+    .mode=e->control|(e->guide ? 0x80000000u : 0u),.count=max_samples(w),
     .stellar=w->stellar ? 1u : 0u,.orbit=w->orbit ? (uint32_t)(w->orbit-w->objects) : UINT32_MAX,
     .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.light_tree=lt ? 1u : 0u,.env_p=w->env_p,
     .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
@@ -522,13 +509,12 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   bool need_host_raw=!gpu_denoise || keep_raw;
   size_t read_bytes=need_host_raw ? raw_bytes : plane_bytes;
   unsigned paths=1048576u/(depth+1u);
-  bool exact_static=false;
-  if (bits&MovingOn) BS_CHECK(moving_work_budget(e->world,e->width,depth,bits,&paths,&exact_static));
+  if (bits&MovingOn) BS_CHECK(moving_work_budget(e->world,e->width,depth,bits,&paths));
   BS_CHECK(bs_vk_begin(v));
   unsigned built=0;
   BS_CHECK(bs_vk_geometry(v,e->world,owner,&built));
   BS_CHECK(bs_vk_atlas(v,e->world,owner));
-  BS_CHECK(frame(v,e,n,read_bytes,bits,exact_static));
+  BS_CHECK(frame(v,e,n,read_bytes,bits));
   if (gpu_denoise) vk_denoise_bind(v,dn);
   BS_CHECK(bs_vk_submit(v));
 

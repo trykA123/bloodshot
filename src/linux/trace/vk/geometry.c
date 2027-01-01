@@ -209,27 +209,28 @@ static double det3_seg_d(const double x[3],const double y[3],const double z[3]) 
 }
 
 // Bound every float32 intermediate in poseAt() across the entire continuous
-// interval u in [0, 1] (lerp, cross products, determinant partial sums,
-// 1/det, and adjugate*inv_det), exact cubic minimum |det(A + u*D)|, and a
-// relative float32 cancellation floor so RNE rounding cannot zero/flip det.
+// interval u in [0, 1]. Keeping column peaks C_k in [2^-20, 2^20], origin in
+// [-2^24, 2^24], and dmin > 64*Eps32 * max(dmax, 8*C0*C1*C2) proves
+// |det(M_norm(u))| > 64*Eps32 >> 1e-30 and dual column norms in [2^-22, 2^38]
+// for every u in [0, 1], with zero FTZ, zero overflow, and zero zero-dual hits.
 static bool segment_pose_safe(Pose p0,Pose p1) {
-  // Keep column entries and dual entries within 2^120 so neither M nor M^-T
-  // can overflow float32 or flush to subnormal on Vulkan FTZ devices.
-  static const double SafeMax=1.0e37,SafeCol=1.3292279957849159e36,Eps32=1.1920929e-7;
+  static const double SafeCol=1048576.0,MinCol=1.0/1048576.0,SafeOrig=16777216.0,Eps32=1.1920929e-7;
   if (!finite3(p0.b.x) || !finite3(p0.b.y) || !finite3(p0.b.z) || !finite3(p0.o) ||
       !finite3(p1.b.x) || !finite3(p1.b.y) || !finite3(p1.b.z) || !finite3(p1.o))
     return false;
-  double a[3][3],b[3][3],d[3][3],m[3][3];
+  double a[3][3],b[3][3],d[3][3],m[3][3],col_max[3]={0.0,0.0,0.0};
   const V c0[3]={p0.b.x,p0.b.y,p0.b.z},c1[3]={p1.b.x,p1.b.y,p1.b.z};
   for (int k=0;k<3;k++) {
     double o0=p0.o[k],o1=p1.o[k],od=o1-o0;
-    if (!isfinite(od) || fabs(o0)>SafeMax || fabs(o1)>SafeMax || fabs(od)>SafeMax) return false;
+    if (!isfinite(od) || fabs(o0)>SafeOrig || fabs(o1)>SafeOrig || fabs(od)>2.0*SafeOrig) return false;
     for (int r=0;r<3;r++) {
       a[k][r]=c0[k][r]; b[k][r]=c1[k][r]; d[k][r]=b[k][r]-a[k][r];
       double mx=fabs(a[k][r])>fabs(b[k][r]) ? fabs(a[k][r]) : fabs(b[k][r]);
-      if (!isfinite(d[k][r]) || mx>SafeCol || fabs(d[k][r])>SafeMax) return false;
+      if (!isfinite(d[k][r]) || mx>SafeCol) return false;
       m[k][r]=mx;
+      if (mx>col_max[k]) col_max[k]=mx;
     }
+    if (!(col_max[k]>=MinCol)) return false;
   }
   double kv[3]={m[1][1]*m[2][2]+m[1][2]*m[2][1],
                 m[1][2]*m[2][0]+m[1][0]*m[2][2],
@@ -247,7 +248,8 @@ static bool segment_pose_safe(Pose p0,Pose p1) {
     if (nv[r]>cmax) cmax=nv[r];
   }
   double dmax=m[0][0]*kv[0]+m[0][1]*kv[1]+m[0][2]*kv[2];
-  if (!isfinite(cmax) || cmax>SafeMax || !isfinite(dmax) || dmax>SafeMax) return false;
+  double col_prod=8.0*col_max[0]*col_max[1]*col_max[2];
+  if (!isfinite(cmax) || !isfinite(dmax) || !isfinite(col_prod)) return false;
   double f=det3_seg_d(a[0],a[1],a[2]),end=det3_seg_d(b[0],b[1],b[2]);
   if (!isfinite(f) || !isfinite(end) || f*end<=0.0) return false;
   double dmin=fabs(f)<fabs(end) ? fabs(f) : fabs(end);
@@ -288,11 +290,12 @@ static bool segment_pose_safe(Pose p0,Pose p1) {
       if (fabs(val)<dmin) dmin=fabs(val);
     }
   }
-  double rel_floor=64.0*Eps32*dmax;
+  double scale_bound=dmax>col_prod ? dmax : col_prod;
+  double rel_floor=64.0*Eps32*scale_bound;
   double floor_det=rel_floor>1.e-24 ? rel_floor : 1.e-24;
   if (!(dmin>floor_det)) return false;
   double inv=1.0/dmin;
-  return isfinite(inv) && inv<=SafeMax && isfinite(cmax*inv) && cmax*inv<=SafeCol;
+  return isfinite(inv) && isfinite(cmax*inv) && cmax*inv<=1.0e12;
 }
 
 static bool col_dot_safe(Axes b) {
@@ -327,6 +330,49 @@ bool bs_vk_moving_pose_safe(const Object *o) {
     double len2=dx*dx+dz*dz;
     if (!isfinite(len2) || len2>1.7e38 || !col_dot_safe(o->open.b)) return false;
   }
+  return true;
+}
+
+bool bs_vk_moving_mesh_safe(const World *w) {
+  // Keep every vertex coordinate, camera eye, and static pose in the safe
+  // envelope (|v| <= 2^24, |eye| <= 2^24) so sheared Woop projections stay
+  // <= 2^47 and wtDet2 / wtTwoProd can never overflow float32 without
+  // needing per-axis pre-scaling that could zero small signed offsets.
+  static const float SafeCoord=16777216.0f,SafeStatCol=1048576.0f;
+  for (int k=0;k<3;k++) {
+    if (!isfinite(w->c[k]) || fabsf(w->c[k])>SafeCoord) return false;
+    if (w->c[BS_CAM_CLOSE_TAN_HALF_FOV]!=0.f &&
+        (!isfinite(w->c[BS_CAM_CLOSE_EYE_X+k]) || fabsf(w->c[BS_CAM_CLOSE_EYE_X+k])>SafeCoord))
+      return false;
+  }
+  unsigned nmeshes=w->bank->ns/4u;
+  bool *checked=calloc(nmeshes ? nmeshes : 1u,sizeof *checked);
+  if (!checked) return false;
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    if (!o->mask) continue;
+    if (o->mesh>=nmeshes) { free(checked); return false; }
+    if (!bs_vk_obj_moving(o)) {
+      const V cols[3]={o->open.b.x,o->open.b.y,o->open.b.z};
+      for (int k=0;k<3;k++) {
+        if (!isfinite(o->open.o[k]) || fabsf(o->open.o[k])>SafeCoord) { free(checked); return false; }
+        for (int r=0;r<3;r++)
+          if (!isfinite(cols[k][r]) || fabsf(cols[k][r])>SafeStatCol) { free(checked); return false; }
+      }
+    }
+    if (checked[o->mesh]) continue;
+    checked[o->mesh]=true;
+    Span sp=w->bank->meshes[o->mesh].span;
+    uint32_t nv=sp.count&CountMask;
+    for (uint32_t k=0;k<nv;k++) {
+      V v=load3(w->bank->vertices+8ull*(sp.start+k));
+      if (!finite3(v) || fabsf(v.x)>SafeCoord || fabsf(v.y)>SafeCoord || fabsf(v.z)>SafeCoord) {
+        free(checked);
+        return false;
+      }
+    }
+  }
+  free(checked);
   return true;
 }
 
@@ -411,7 +457,7 @@ static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,bo
     if ((g->vertices.address&3u) || (g->indices.address&3u))
       return "Vulkan unaligned geometry device address";
     shape->geometryType=VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-    shape->flags=VK_GEOMETRY_OPAQUE_BIT_KHR;
+    shape->flags=VK_GEOMETRY_OPAQUE_BIT_KHR|VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
     shape->geometry.triangles=(VkAccelerationStructureGeometryTrianglesDataKHR){
       .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
       .vertexFormat=VK_FORMAT_R32G32B32_SFLOAT,

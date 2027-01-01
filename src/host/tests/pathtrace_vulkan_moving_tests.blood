@@ -365,7 +365,7 @@ priv fn vk_moving_render_cases(dir: str, mode: str)
     save_parity_case(dir, mode, "moving_repack_f3", g_grow, sf3, 16u32, 16u32)?
 
     // 12. Valid near-degenerate moving triangles (Codex R4 Counterexamples A & B) with
-    // deterministic zero-jitter perpendicular rays: must hit and match CPU bit-for-bit.
+    // deterministic zero-jitter perpendicular rays: must hit and match CPU exactly (0.0 delta).
     let g_nd = Geometry3D {}
     let p_nd = g_nd.add(Mesh3D.panel())
     let cz_nd = v3(0.0, 0.0, 1.0)
@@ -464,20 +464,29 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
             check_vulkan_parity(dir, ctrl_name, 5.0e-4, 1.0e-4)?
         }
 
+        // Stochastic path-traced moving scenes: verify within Monte Carlo float32 tolerance.
         for name in [
             "moving_affine", "moving_trs_cam", "moving_rolling",
             "moving_mist", "moving_glass_regolith", "moving_transfusion_bead",
-            "moving_optical_shell", "moving_degenerate_tri",
+            "moving_optical_shell",
             "moving_exact_end_hit", "moving_exact_end_miss",
             "moving_static_exact_end_hit", "moving_static_exact_end_miss",
-            "moving_tie_mov_wins", "moving_tie_stat_wins", "moving_tie_mov_mov",
-            "moving_tie_3way_ssm", "moving_tie_3way_sms", "moving_tie_3way_mss",
-            "moving_repack_f2", "moving_repack_f3",
-            "moving_near_deg_a", "moving_near_deg_b", "moving_2d_tile",
+            "moving_repack_f2", "moving_repack_f3", "moving_2d_tile",
         ] {
             let bits = parse_vulkan_variant(vk_log, name) ?? 0u32
             assert (bits & VK_MOVING_BIT) == VK_MOVING_BIT
             check_vulkan_parity(dir, name, 2.0e-3, 3.0e-4)?
+        }
+        // Deterministic constant-emission hit/tie/degeneracy scenes: assert exact 0.0 CPU parity.
+        for exact_name in [
+            "moving_degenerate_tri",
+            "moving_tie_mov_wins", "moving_tie_stat_wins", "moving_tie_mov_mov",
+            "moving_tie_3way_ssm", "moving_tie_3way_sms", "moving_tie_3way_mss",
+            "moving_near_deg_a", "moving_near_deg_b",
+        ] {
+            let bits = parse_vulkan_variant(vk_log, exact_name) ?? 0u32
+            assert (bits & VK_MOVING_BIT) == VK_MOVING_BIT
+            check_vulkan_parity(dir, exact_name, 0.0, 0.0)?
         }
         // Linear hardware sampler 8-bit sub-texel quantization can flip 1 sample of 24 right on a 2x2 bilinear cutout contour.
         let cut_bits = parse_vulkan_variant(vk_log, "moving_cutout") ?? 0u32
