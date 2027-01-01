@@ -36,6 +36,9 @@ typedef struct VkAccelerationStructureInstanceKHR {
   VkGeometryInstanceFlagsKHR flags : 8;
   uint64_t accelerationStructureReference;
 } VkAccelerationStructureInstanceKHR;
+_Static_assert(sizeof(VkTransformMatrixKHR) == 48, "VkTransformMatrixKHR must be 48 bytes");
+_Static_assert(sizeof(VkAabbPositionsKHR) == 24, "VkAabbPositionsKHR must be 24 bytes");
+_Static_assert(sizeof(VkAccelerationStructureInstanceKHR) == 64, "VkAccelerationStructureInstanceKHR must be 64 bytes");
 
 typedef struct VkAccelerationStructureGeometryTrianglesDataKHR {
   VkStructureType sType;

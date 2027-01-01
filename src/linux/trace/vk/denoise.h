@@ -44,8 +44,7 @@ static void vk_denoise_free_buffers(Vulkan *v, VkDenoise *dn) {
 }
 
 static void vk_denoise_free(Vulkan *v, VkDenoise *dn) {
-  if (v->device && v->queue) {
-    v->fn.DeviceWaitIdle(v->device);
+  if (v->device && v->queue && bs_vk_wait_idle(v)) {
     if (dn->pipeline) v->fn.DestroyPipeline(v->device, dn->pipeline, NULL);
     if (dn->shader) v->fn.DestroyShaderModule(v->device, dn->shader, NULL);
     if (dn->layout) v->fn.DestroyPipelineLayout(v->device, dn->layout, NULL);

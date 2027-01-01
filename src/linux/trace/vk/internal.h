@@ -101,6 +101,7 @@ typedef struct {
   VkCommandPool pool;
   VkCommandBuffer commands[Ring],cmd;
   VkFence fences[Ring];
+  bool inflight[Ring],unsafe_destroy;
   uint64_t submitted;
   VkDescriptorSetLayout bindings;
   VkDescriptorPool descriptors;
@@ -142,6 +143,9 @@ static inline bool bs_vk_static_regolith(const Object *o) {
 static inline bool bs_vk_obj_moving(const Object *o) {
   return o->moves && !bs_vk_static_regolith(o);
 }
+static inline size_t bs_vk_align_pad(VkDeviceAddress addr,size_t align) {
+  return (size_t)(((addr+(align-1u))&~(VkDeviceAddress)(align-1u))-addr);
+}
 static inline uint64_t bs_vk_mesh_bvh_words(const Mesh *m) {
   uint64_t u=m->tree.used;
   return 8ull*u+((u+1ull)/2ull)+(uint64_t)(m->span.length/3u);
@@ -149,7 +153,10 @@ static inline uint64_t bs_vk_mesh_bvh_words(const Mesh *m) {
 
 #pragma GCC visibility push(hidden)
 const char *bs_vk_device(Vulkan *v,bool force);
-void bs_vk_close(Vulkan *v);
+bool bs_vk_wait_idle(Vulkan *v);
+bool bs_vk_close(Vulkan *v);
+bool bs_vk_moving_pose_safe(const Object *o);
+bool bs_vk_moving_proxy_box(const World *w,const Object *o,float bmin_out[3],float ext_out[3]);
 const char *bs_vk_begin(Vulkan *v);
 const char *bs_vk_submit(Vulkan *v);
 void bs_vk_barrier(Vulkan *v,uint32_t src,uint32_t access,uint32_t dst,uint32_t need);

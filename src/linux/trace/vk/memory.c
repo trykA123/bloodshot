@@ -5,6 +5,7 @@ const char *bs_vk_begin(Vulkan *v) {
   v->cmd=v->commands[i];
   if (v->submitted>=Ring) {
     BS_VK(v->fn.WaitForFences(v->device,1,&v->fences[i],1,UINT64_MAX));
+    v->inflight[i]=false;
     BS_VK(v->fn.ResetFences(v->device,1,&v->fences[i]));
     BS_VK(v->fn.ResetCommandBuffer(v->cmd,0));
   }
@@ -18,7 +19,9 @@ const char *bs_vk_submit(Vulkan *v) {
   BS_VK(v->fn.EndCommandBuffer(v->cmd));
   VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,
                        .commandBufferCount=1,.pCommandBuffers=&v->cmd};
-  BS_VK(v->fn.QueueSubmit(v->queue,1,&submit,v->fences[v->submitted%Ring]));
+  unsigned slot=v->submitted%Ring;
+  BS_VK(v->fn.QueueSubmit(v->queue,1,&submit,v->fences[slot]));
+  v->inflight[slot]=true;
   v->submitted++;
   return NULL;
 }

@@ -68,6 +68,28 @@ static uint64_t moving_bvh_words(const World *w) {
   return words;
 }
 
+static const char *moving_work_budget(const World *w,unsigned width,unsigned depth,unsigned *divisor_out) {
+  uint64_t total_cost=0,max_cost=0,work=0,draws=0;
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    if (!o->mask || !bs_vk_obj_moving(o)) continue;
+    const Mesh *m=w->bank->meshes+o->mesh;
+    uint64_t u=m->tree.used,tris=m->span.length/3u;
+    uint64_t cost=u>tris ? u : tris;
+    draws++;
+    total_cost+=cost;
+    if (cost>max_cost) max_cost=cost;
+    work+=1u+(cost+63u)/64u;
+  }
+  uint64_t div=1u+work/64u;
+  uint64_t min_paths=(uint64_t)width*((uint64_t)depth+1u);
+  if (draws>4096u || max_cost>524288u || total_cost>2097152u ||
+      div>65536u || min_paths>1048576ull/div)
+    return "Vulkan moving instance complexity exceeds dispatch budget";
+  if (divisor_out) *divisor_out=(unsigned)div;
+  return NULL;
+}
+
 // Reject before looking up a device or touching the exposure. Every extra
 // shader path must opt in here, including new negative draw tags.
 static const char *vk_supports(const Exposure *e,unsigned *bits) {
@@ -102,11 +124,32 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     const Material *m=&o->m;
     if (mat_ext_unsupported(o->ext,o->mask!=0u)) return "Vulkan does not support MatExt";
     if (o->canopy) return "Vulkan does not support moving instances";
+    float mode=m->close_origin.w;
+    if (mode!=0.f && mode!=1.f && mode!=2.f && mode!=3.f)
+      return "Vulkan unsupported motion mode";
     if (bs_vk_obj_moving(o)) {
       int kind=(int)m->finish.w;
-      if (kind!=BS_DRAW_INSTANCE && kind!=BS_DRAW_OPTICAL_SHELL && kind!=BS_DRAW_BOUNCE_CARD &&
-          kind!=BS_DRAW_TERRAIN && kind!=BS_DRAW_REGOLITH && kind!=BS_DRAW_MIST)
+      if (kind==BS_DRAW_INSTANCE) {
+        // BS_MOTION_AFFINE (1), BS_MOTION_ROLLING (2), BS_MOTION_SRT (3)
+      } else if (kind==BS_DRAW_OPTICAL_SHELL || kind==BS_DRAW_BOUNCE_CARD ||
+                 kind==BS_DRAW_TERRAIN || kind==BS_DRAW_REGOLITH) {
+        if (mode==BS_MOTION_ROLLING) return "Vulkan unsupported motion mode";
+      } else if (kind==BS_DRAW_MIST) {
+        if (mode!=BS_MOTION_AFFINE ||
+            !bs_vk_same_v3(o->open.b.x,o->close.b.x) ||
+            !bs_vk_same_v3(o->open.b.y,o->close.b.y) ||
+            !bs_vk_same_v3(o->open.b.z,o->close.b.z))
+          return "Vulkan unsupported motion mode";
+      } else {
         return "Vulkan does not support moving instances";
+      }
+      if (!bs_vk_moving_pose_safe(o))
+        return "Vulkan moving instance bounds exceed float32 range";
+      if (o->mask) {
+        float bmin[3],ext[3];
+        if (!bs_vk_moving_proxy_box(w,o,bmin,ext))
+          return "Vulkan moving instance bounds exceed float32 range";
+      }
       key|=MovingOn;
     }
     switch ((int)m->finish.w) {
@@ -153,6 +196,8 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // the exposure/scene (optional AOV planes, 16-word Fog/Air3D/env prefix, and
   // stellar meter / limb budget).
   if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn|RockOn;
+  if (key&MovingOn)
+    BS_CHECK(moving_work_budget(w,e->width,(unsigned)c[BS_CAM_BOUNCES],NULL));
   *bits=key;
   return NULL;
 }
@@ -173,6 +218,7 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
     uint64_t bvh=moving_bvh_words(w);
     if (bvh==UINT64_MAX || bvh>limit/4 || (uint64_t)w->bank->ni+bvh>limit/4 || (uint64_t)w->bank->ni+bvh>=UINT32_MAX)
       return "Vulkan scene exceeds storage buffer range";
+    BS_CHECK(moving_work_budget(w,e->width,(unsigned)w->c[BS_CAM_BOUNCES],NULL));
   }
   size_t sky=w->dome ? (size_t)w->dome->width*w->dome->height : 0;
   if (BS_MAP_PLANES*2*w->maps->used+sky+1>limit/sizeof(V4))
@@ -337,6 +383,7 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
     if (dn_err) {
       // Cleanly fall back to full-frame readback and CPU pt_filter on OOM or limit errors.
       vk_denoise_free(v,dn);
+      if (v->unsafe_destroy) return dn_err;
       gpu_denoise=false;
       defer_out=false;
       if (getenv("BLOODSHOT_GPU_INFO"))
@@ -356,7 +403,10 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   // Bound the work per queue submission, not just per dispatch. Fences
   // throttle only when recycling command buffers. No pixels cross the bus
   // between sample batches, and the running sums retain Sobol order.
-  unsigned paths=1048576/(depth+1);
+  unsigned mov_div=1u;
+  if (bits&MovingOn) BS_CHECK(moving_work_budget(e->world,e->width,depth,&mov_div));
+  unsigned paths=1048576u/((depth+1u)*mov_div);
+  if (!paths) paths=1u;
   unsigned batch=paths/e->width;
   if (!batch) batch=1;
   if (batch>8) batch=8;
@@ -391,7 +441,11 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
       submitted++;
     }
   }
-  BS_VK(v->fn.WaitForFences(v->device,1,&v->fences[(v->submitted-1)%Ring],1,UINT64_MAX));
+  VkFence active[Ring];
+  unsigned active_count=0;
+  for (unsigned i=0;i<Ring;i++) if (v->inflight[i] && v->fences[i]) active[active_count++]=v->fences[i];
+  if (active_count) BS_VK(v->fn.WaitForFences(v->device,active_count,active,1,UINT64_MAX));
+  memset(v->inflight,0,sizeof v->inflight);
   size_t readback_bytes=0;
   if (need_host_raw) {
     readback_bytes+=raw_bytes;
@@ -518,7 +572,7 @@ const char *pt_vulkan(Scene *s,Exposure *e,bool force) {
   // Never reuse partially submitted work, failed uploads or a lost device.
   if (error) {
     vk_denoise_free(v,&t->denoise);
-    bs_vk_close(v);
+    if (!bs_vk_close(v)) t->unavailable[0]=t->unavailable[1]="Vulkan device wait failed after error";
     e->denoised=false;
     e->denoised_out=NULL;
   }

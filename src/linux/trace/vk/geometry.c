@@ -157,18 +157,126 @@ static const char *bank(Vulkan *v,const World *w,uint64_t owner) {
   return NULL;
 }
 
+static bool pose_arith_ok(Pose p) {
+  if (!finite3(p.b.x) || !finite3(p.b.y) || !finite3(p.b.z) || !finite3(p.o)) return false;
+  V k=cross(p.b.y,p.b.z),l=cross(p.b.z,p.b.x),m=cross(p.b.x,p.b.y);
+  float det=dot(p.b.x,k);
+  if (!finite3(k) || !finite3(l) || !finite3(m) || !isfinite(det) || fabsf(det)<=1.e-30f) return false;
+  float inv=1.f/det;
+  return isfinite(inv) && finite3(k*inv) && finite3(l*inv) && finite3(m*inv);
+}
+
+bool bs_vk_moving_pose_safe(const Object *o) {
+  if (!finite3(o->open.o) || !finite3(o->close.o) || !finite3(o->close.o-o->open.o)) return false;
+  if (o->m.finish.w==BS_DRAW_MIST)
+    return finite3(o->dual.x) && finite3(o->dual.y) && finite3(o->dual.z);
+  if (o->m.close_origin.w==BS_MOTION_SRT) {
+    if (!srt_valid(o->open.b,o->close.b)) return false;
+    Pose prev=srt_pose_key(o->open,o->close,0.f);
+    if (!pose_arith_ok(prev)) return false;
+    for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
+      Pose cur=srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1));
+      if (!pose_arith_ok(cur)) return false;
+      if (!finite3(cur.b.x-prev.b.x) || !finite3(cur.b.y-prev.b.y) || !finite3(cur.b.z-prev.b.z))
+        return false;
+      if (!pose_arith_ok(interpolate(prev,cur,.5f))) return false;
+      prev=cur;
+    }
+    return true;
+  }
+  if (!finite3(o->close.b.x-o->open.b.x) || !finite3(o->close.b.y-o->open.b.y) ||
+      !finite3(o->close.b.z-o->open.b.z))
+    return false;
+  if (!pose_arith_ok(o->open) || !pose_arith_ok(o->close) ||
+      !pose_arith_ok(interpolate(o->open,o->close,.5f)))
+    return false;
+  if (o->m.close_origin.w==BS_MOTION_ROLLING) {
+    V d=o->close.o-o->open.o;
+    if (!isfinite(d.x*d.x+d.z*d.z) || !isfinite(dot(o->open.b.x,o->open.b.x))) return false;
+  }
+  return true;
+}
+
+static bool box_transform_d(const double lmin[3],const double lmax[3],Pose p,
+                            double out_min[3],double out_max[3]) {
+  double c[3],h[3];
+  for (int k=0;k<3;k++) {
+    c[k]=.5*(lmin[k]+lmax[k]);
+    h[k]=.5*(lmax[k]-lmin[k]);
+  }
+  for (int a=0;a<3;a++) {
+    double wc=(double)p.o[a]+(double)p.b.x[a]*c[0]+(double)p.b.y[a]*c[1]+(double)p.b.z[a]*c[2];
+    double r=fabs((double)p.b.x[a])*h[0]+fabs((double)p.b.y[a])*h[1]+fabs((double)p.b.z[a])*h[2];
+    out_min[a]=wc-r;
+    out_max[a]=wc+r;
+    if (!isfinite(out_min[a]) || !isfinite(out_max[a]) || out_min[a]>out_max[a]) return false;
+  }
+  return true;
+}
+
+bool bs_vk_moving_proxy_box(const World *w,const Object *o,float bmin_out[3],float ext_out[3]) {
+  if (o->mesh>=w->bank->ns/4u) return false;
+  const Tree *tree=&w->bank->meshes[o->mesh].tree;
+  if (!tree->used || !tree->nodes) return false;
+  Node root=tree->nodes[0];
+  double lmin[3],lmax[3];
+  for (int k=0;k<3;k++) {
+    lmin[k]=root.x[k]; lmax[k]=root.y[k];
+    if (!isfinite(lmin[k]) || !isfinite(lmax[k]) || lmin[k]>lmax[k]) return false;
+  }
+  double dmin[3],dmax[3],kmin[3],kmax[3];
+  if (o->m.close_origin.w==BS_MOTION_SRT) {
+    if (!box_transform_d(lmin,lmax,srt_pose_key(o->open,o->close,0.f),dmin,dmax)) return false;
+    for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
+      Pose kp=srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1));
+      if (!box_transform_d(lmin,lmax,kp,kmin,kmax)) return false;
+      for (int a=0;a<3;a++) {
+        if (kmin[a]<dmin[a]) dmin[a]=kmin[a];
+        if (kmax[a]>dmax[a]) dmax[a]=kmax[a];
+      }
+    }
+  } else {
+    if (!box_transform_d(lmin,lmax,o->open,dmin,dmax)) return false;
+    if (!box_transform_d(lmin,lmax,o->close,kmin,kmax)) return false;
+    for (int a=0;a<3;a++) {
+      if (kmin[a]<dmin[a]) dmin[a]=kmin[a];
+      if (kmax[a]>dmax[a]) dmax[a]=kmax[a];
+    }
+  }
+  for (int a=0;a<3;a++) {
+    double mag=fabs(dmin[a])>fabs(dmax[a]) ? fabs(dmin[a]) : fabs(dmax[a]);
+    double pad=mag*1.e-5;
+    if (pad<1.e-6) pad=1.e-6;
+    double lo=dmin[a]-pad,hi=dmax[a]+pad,ex=hi-lo;
+    if (!isfinite(lo) || !isfinite(hi) || !isfinite(ex) || !(ex>0.0)) return false;
+    float flo=(float)lo,fhi=(float)hi,fex=(float)ex;
+    if (!isfinite(flo) || !isfinite(fhi) || !isfinite(fex) || !(fex>0.f)) return false;
+    if ((double)flo>dmin[a]) flo=nextafterf(flo,-INFINITY);
+    if ((double)flo+(double)fex<dmax[a]) {
+      fex=(float)(dmax[a]-(double)flo);
+      if ((double)flo+(double)fex<dmax[a]) fex=nextafterf(fex,INFINITY);
+    }
+    if (!isfinite(flo) || !isfinite(fex) || !(fex>0.f) || !isfinite(flo+fex)) return false;
+    bmin_out[a]=flo;
+    ext_out[a]=fex;
+  }
+  return true;
+}
+
 typedef struct {
   VkAccelerationStructureGeometryKHR shape;
   VkAccelerationStructureBuildGeometryInfoKHR info;
   VkAccelerationStructureBuildRangeInfoKHR range;
 } Build;
 
-static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,bool aabb,size_t *scratch) {
+static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,bool aabb,size_t addr_off,size_t *scratch) {
   Geometry *g=&v->geo;
   VkAccelerationStructureGeometryKHR *shape=&b->shape;
   shape->sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
   if (span) {
     if (count>v->limits.maxPrimitiveCount) return "Vulkan mesh exceeds device primitive count";
+    if ((g->vertices.address&3u) || (g->indices.address&3u))
+      return "Vulkan unaligned geometry device address";
     shape->geometryType=VK_GEOMETRY_TYPE_TRIANGLES_KHR;
     shape->flags=VK_GEOMETRY_OPAQUE_BIT_KHR;
     shape->geometry.triangles=(VkAccelerationStructureGeometryTrianglesDataKHR){
@@ -182,12 +290,12 @@ static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,bo
     shape->flags=0;
     shape->geometry.aabbs=(VkAccelerationStructureGeometryAabbsDataKHR){
       .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
-      .data.deviceAddress=g->aabb.address,.stride=sizeof(VkAabbPositionsKHR)};
+      .data.deviceAddress=g->aabb.address+addr_off,.stride=sizeof(VkAabbPositionsKHR)};
   } else {
     shape->geometryType=VK_GEOMETRY_TYPE_INSTANCES_KHR;
     shape->geometry.instances=(VkAccelerationStructureGeometryInstancesDataKHR){
       .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
-      .data.deviceAddress=g->instances.address};
+      .data.deviceAddress=g->instances.address+addr_off};
   }
   b->info=(VkAccelerationStructureBuildGeometryInfoKHR){
     .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
@@ -221,9 +329,10 @@ static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,bo
 
 static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built) {
   Geometry *g=&v->geo;
-  BS_CHECK(bs_vk_buffer(v,&g->instances,w->count*sizeof(VkAccelerationStructureInstanceKHR),
-                        BS_INPUT|BS_ADDRESS,true));
-  VkAccelerationStructureInstanceKHR *instances=g->instances.host;
+  size_t inst_bytes=(size_t)w->count*sizeof(VkAccelerationStructureInstanceKHR)+16u;
+  BS_CHECK(bs_vk_buffer(v,&g->instances,inst_bytes,BS_INPUT|BS_ADDRESS,true));
+  size_t inst_off=bs_vk_align_pad(g->instances.address,16u);
+  char *inst_dst=(char *)g->instances.host+inst_off;
   size_t scratch=0;
   unsigned count=0;
   for (unsigned i=0;i<w->count;i++) {
@@ -232,27 +341,28 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
     if (bs_vk_obj_moving(o)) {
       if (!g->unit_box.handle) {
         static const VkAabbPositionsKHR unit={0.f,0.f,0.f,1.f,1.f,1.f};
-        BS_CHECK(bs_vk_buffer(v,&g->aabb,sizeof unit,BS_INPUT|BS_ADDRESS,true));
-        memcpy(g->aabb.host,&unit,sizeof unit);
-        BS_CHECK(plan(v,&g->unit_box,builds+*built,NULL,1,true,&scratch));
+        BS_CHECK(bs_vk_buffer(v,&g->aabb,sizeof unit+8u,BS_INPUT|BS_ADDRESS,true));
+        size_t aabb_off=bs_vk_align_pad(g->aabb.address,8u);
+        memcpy((char *)g->aabb.host+aabb_off,&unit,sizeof unit);
+        BS_CHECK(plan(v,&g->unit_box,builds+*built,NULL,1,true,aabb_off,&scratch));
         (*built)++;
       }
-      V bmin=o->box.min,bmax=o->box.max;
-      V pad=vmax(rgb(1.e-6f),vmax(vabs(bmin),vabs(bmax))*1.e-5f);
-      bmin-=pad; bmax+=pad;
-      V ext=bmax-bmin;
+      float bmin[3],ext[3];
+      if (!bs_vk_moving_proxy_box(w,o,bmin,ext))
+        return "Vulkan moving instance bounds exceed float32 range";
       VkAccelerationStructureInstanceKHR instance={
         .instanceCustomIndex=i,.mask=o->mask,.accelerationStructureReference=g->unit_box.address,
         .flags=VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR};
-      instance.transform.matrix[0][0]=ext.x; instance.transform.matrix[0][3]=bmin.x;
-      instance.transform.matrix[1][1]=ext.y; instance.transform.matrix[1][3]=bmin.y;
-      instance.transform.matrix[2][2]=ext.z; instance.transform.matrix[2][3]=bmin.z;
-      instances[count++]=instance;
+      instance.transform.matrix[0][0]=ext[0]; instance.transform.matrix[0][3]=bmin[0];
+      instance.transform.matrix[1][1]=ext[1]; instance.transform.matrix[1][3]=bmin[1];
+      instance.transform.matrix[2][2]=ext[2]; instance.transform.matrix[2][3]=bmin[2];
+      memcpy(inst_dst+(size_t)count*sizeof instance,&instance,sizeof instance);
+      count++;
       continue;
     }
     Bottom *m=&g->meshes[o->mesh];
     if (!m->tree.handle) {
-      BS_CHECK(plan(v,&m->tree,builds+*built,&m->span,m->span.length/3,false,&scratch));
+      BS_CHECK(plan(v,&m->tree,builds+*built,&m->span,m->span.length/3,false,0,&scratch));
       (*built)++;
     }
     VkAccelerationStructureInstanceKHR instance={
@@ -262,9 +372,10 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
       float *row=instance.transform.matrix[k];
       row[0]=o->open.b.x[k]; row[1]=o->open.b.y[k]; row[2]=o->open.b.z[k]; row[3]=o->open.o[k];
     }
-    instances[count++]=instance;
+    memcpy(inst_dst+(size_t)count*sizeof instance,&instance,sizeof instance);
+    count++;
   }
-  BS_CHECK(plan(v,&g->top,builds+*built,NULL,count,false,&scratch));
+  BS_CHECK(plan(v,&g->top,builds+*built,NULL,count,false,inst_off,&scratch));
   // Reuse one aligned scratch range. Each barrier protects both scratch
   // reuse and the read of completed bottom levels by the top-level build.
   size_t align=v->limits.minAccelerationStructureScratchOffsetAlignment;

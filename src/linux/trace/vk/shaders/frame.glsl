@@ -133,10 +133,11 @@ mat3 srtEval(vec4 q0,vec4 q1,vec3 s0,vec3 s1,float t) {
         vec3(2.*(xz+wy),2.*(yz-wx),1.-2.*(xx+yy))*sc.z);
 }
 Pose poseAt(Object m,float t) {
-    if (!hasMoving || m.closeOffset.w==0.)
+    float mode=m.closeOffset.w;
+    if (!hasMoving || !(mode==1. || mode==2. || mode==3.))
         return Pose(mat3(m.x.xyz,m.y.xyz,m.z.xyz),mat3(m.nx.xyz,m.ny.xyz,m.nz.xyz),m.offset.xyz);
     vec3 a,b,c;
-    if (m.closeOffset.w==3.) {
+    if (mode==3.) {
         vec3 s0,s1;
         vec4 q0=srtQuat(m.x.xyz,m.y.xyz,m.z.xyz,s0);
         vec4 q1=srtQuat(m.closeX.xyz,m.closeY.xyz,m.closeZ.xyz,s1);
@@ -153,7 +154,8 @@ Pose poseAt(Object m,float t) {
         c=m.z.xyz+t*(m.closeZ.xyz-m.z.xyz);
     }
     vec3 k=cross(b,c);
-    mat3 d=mat3(k,cross(c,a),cross(a,b))*(1./dot(a,k));
+    float det=dot(a,k);
+    mat3 d=abs(det)>1.e-30 ? mat3(k,cross(c,a),cross(a,b))*(1./det) : mat3(0.);
     return Pose(mat3(a,b,c),d,m.offset.xyz+t*(m.closeOffset.xyz-m.offset.xyz));
 }
 struct Surface {

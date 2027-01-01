@@ -432,14 +432,15 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     if (panel_light && m->cone.y>0.f) o->mask&=~(uint32_t)Shadow;
     if (o->mask) {
       Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);
-      boxes[j]=box_transform(local,o->open);
-      if (o->moves) {
-        if (m->close_origin.w==BS_MOTION_SRT) {
-          for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
-            Box kb=box_transform(local,srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1)));
-            boxes[j]=include(include(boxes[j],kb.min),kb.max);
-          }
-        } else {
+      if (o->moves && m->close_origin.w==BS_MOTION_SRT) {
+        boxes[j]=box_transform(local,srt_pose_key(o->open,o->close,0.f));
+        for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
+          Box kb=box_transform(local,srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1)));
+          boxes[j]=include(include(boxes[j],kb.min),kb.max);
+        }
+      } else {
+        boxes[j]=box_transform(local,o->open);
+        if (o->moves) {
           Box end=box_transform(local,o->close);
           boxes[j]=include(include(boxes[j],end.min),end.max);
         }

@@ -183,28 +183,50 @@ const char *bs_vk_device(Vulkan *v,bool force) {
   return NULL;
 }
 
-void bs_vk_close(Vulkan *v) {
+bool bs_vk_wait_idle(Vulkan *v) {
+  if (!v->device || !v->queue) return true;
+  if (v->unsafe_destroy) return false;
+  VkResult r=v->fn.DeviceWaitIdle(v->device);
+  if (r==VK_SUCCESS || r==VK_ERROR_DEVICE_LOST) {
+    memset(v->inflight,0,sizeof v->inflight);
+    return true;
+  }
+  bool done=true;
+  for (unsigned i=0;i<Ring;i++) {
+    if (!v->inflight[i] || !v->fences[i]) continue;
+    VkResult fr=v->fn.WaitForFences(v->device,1,&v->fences[i],1,UINT64_MAX);
+    if (fr==VK_SUCCESS || fr==VK_ERROR_DEVICE_LOST) v->inflight[i]=false;
+    else done=false;
+  }
+  if (!done) v->unsafe_destroy=true;
+  return done;
+}
+
+bool bs_vk_close(Vulkan *v) {
+  bool safe=true;
   if (v->device && v->fn.DestroyDevice) {
     if (v->queue) {
-      v->fn.DeviceWaitIdle(v->device);
-      if (v->pool) v->fn.DestroyCommandPool(v->device,v->pool,NULL);
-      for (unsigned i=0;i<Ring;i++) if (v->fences[i]) v->fn.DestroyFence(v->device,v->fences[i],NULL);
-      bs_vk_free_pipeline(v);
-      bs_vk_free_geometry(v);
-      bs_vk_free_atlas(v);
-      bs_vk_free(v,&v->camera);
-      bs_vk_free(v,&v->draws);
-      bs_vk_free(v,&v->frame);
-      bs_vk_free(v,&v->lookup);
-      bs_vk_free(v,&v->tables);
-      bs_vk_free(v,&v->pixels);
-      bs_vk_free(v,&v->read);
-      bs_vk_free(v,&v->aux);
+      safe=bs_vk_wait_idle(v);
+      if (safe) {
+        if (v->pool) v->fn.DestroyCommandPool(v->device,v->pool,NULL);
+        for (unsigned i=0;i<Ring;i++) if (v->fences[i]) v->fn.DestroyFence(v->device,v->fences[i],NULL);
+        bs_vk_free_pipeline(v);
+        bs_vk_free_geometry(v);
+        bs_vk_free_atlas(v);
+        bs_vk_free(v,&v->camera);
+        bs_vk_free(v,&v->draws);
+        bs_vk_free(v,&v->frame);
+        bs_vk_free(v,&v->lookup);
+        bs_vk_free(v,&v->tables);
+        bs_vk_free(v,&v->pixels);
+        bs_vk_free(v,&v->read);
+        bs_vk_free(v,&v->aux);
+      }
     }
-    v->fn.DestroyDevice(v->device,NULL);
+    if (safe) v->fn.DestroyDevice(v->device,NULL);
   }
-  if (v->instance && v->fn.DestroyInstance) v->fn.DestroyInstance(v->instance,NULL);
-  if (v->module) {
+  if (safe && v->instance && v->fn.DestroyInstance) v->fn.DestroyInstance(v->instance,NULL);
+  if (safe && v->module) {
 #ifdef _WIN32
     FreeLibrary(v->module);
 #else
@@ -212,4 +234,5 @@ void bs_vk_close(Vulkan *v) {
 #endif
   }
   *v=(Vulkan){0};
+  return safe;
 }
