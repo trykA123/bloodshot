@@ -56,6 +56,7 @@ uint budget(Lens lens0,vec2 p) {
     if (hasGlass) {
         for (uint k=0u;k<cam.pilots;k++) {
             float t=cam.pilots==1u ? .5 : .125+float(k)*.75;
+            rayTime=t;
             Lens l=hasCamMotion ? lensAt(t) : lens0;
             Ray r=Ray(l.eye,unit(pinhole(l,p+.5)));
             Hit h=traceRay(r,1u,0.,far,0u,false);
@@ -107,10 +108,11 @@ void main() {
         Net n=Net(seed,j);
         Lens l=lens0;
         float time=0.;
-        if (hasCamMotion && cam.closeEye.w!=0.) {
+        if (hasMoving || (hasCamMotion && cam.closeEye.w!=0.)) {
             time=draw(n,(cam.sky.w!=0. || cam.shutter.x!=0.) ? 4u : 2u);
-            l=lensAt(time);
+            if (hasCamMotion && cam.closeEye.w!=0.) l=lensAt(time);
         }
+        rayTime=time;
         if (hasGroups) for (uint k=0u;k<8u;k++) sampleGroups[k]=vec3(0);
         Result s=integrate(l,time,vec2(p),i,n,px.samples);
         if (hasGroups) for (uint k=0u;k<8u;k++) gsum[k]+=finiteVec(sampleGroups[k]);

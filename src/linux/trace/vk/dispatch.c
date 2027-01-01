@@ -52,12 +52,20 @@ static size_t pixel_planes(const Exposure *e) {
   return (e->world->c[BS_CAM_DENOISE_PASSES]>0.f ? 2u : 1u)+
          ((e->media || e->matte) ? 1u : 0u)+(e->groups ? 1u : 0u);
 }
-static bool same_v3(V a,V b) { return a.x==b.x && a.y==b.y && a.z==b.z; }
-static bool static_regolith(const Object *o) {
-  // Scene3D.regolith always writes close_origin.w == 1 even when open == close.
-  return o->m.finish.w==BS_DRAW_REGOLITH && o->m.close_origin.w==1.f &&
-         same_v3(o->open.b.x,o->close.b.x) && same_v3(o->open.b.y,o->close.b.y) &&
-         same_v3(o->open.b.z,o->close.b.z) && same_v3(o->open.o,o->close.o);
+static uint64_t moving_bvh_words(const World *w) {
+  unsigned n=w->bank->ns/4;
+  bool *seen=calloc(n,sizeof *seen);
+  if (!seen) return UINT64_MAX;
+  uint64_t words=0;
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    if (o->mask && bs_vk_obj_moving(o) && !seen[o->mesh]) {
+      seen[o->mesh]=true;
+      words+=bs_vk_mesh_bvh_words(w->bank->meshes+o->mesh);
+    }
+  }
+  free(seen);
+  return words;
 }
 
 // Reject before looking up a device or touching the exposure. Every extra
@@ -93,7 +101,14 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
     const Object *o=w->objects+j;
     const Material *m=&o->m;
     if (mat_ext_unsupported(o->ext,o->mask!=0u)) return "Vulkan does not support MatExt";
-    if (o->canopy || (o->moves && !static_regolith(o))) return "Vulkan does not support moving instances";
+    if (o->canopy) return "Vulkan does not support moving instances";
+    if (bs_vk_obj_moving(o)) {
+      int kind=(int)m->finish.w;
+      if (kind!=BS_DRAW_INSTANCE && kind!=BS_DRAW_OPTICAL_SHELL && kind!=BS_DRAW_BOUNCE_CARD &&
+          kind!=BS_DRAW_TERRAIN && kind!=BS_DRAW_REGOLITH && kind!=BS_DRAW_MIST)
+        return "Vulkan does not support moving instances";
+      key|=MovingOn;
+    }
     switch ((int)m->finish.w) {
       case BS_DRAW_FOG: case BS_DRAW_MIST: case BS_DRAW_CONTACT_SHADOWS: continue;
       case BS_DRAW_DIRECTIONAL: key|=SunOn; continue;
@@ -154,6 +169,11 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
   if ((uint64_t)e->width*e->height>limit/(planes*sizeof(Pixel))) return "Vulkan frame exceeds storage buffer range";
   if (w->count>limit/sizeof(DrawPacket) || w->bank->ni>limit/4 || w->bank->packed_nv>limit/4)
     return "Vulkan scene exceeds storage buffer range";
+  if (bits&MovingOn) {
+    uint64_t bvh=moving_bvh_words(w);
+    if (bvh==UINT64_MAX || bvh>limit/4 || (uint64_t)w->bank->ni+bvh>limit/4 || (uint64_t)w->bank->ni+bvh>=UINT32_MAX)
+      return "Vulkan scene exceeds storage buffer range";
+  }
   size_t sky=w->dome ? (size_t)w->dome->width*w->dome->height : 0;
   if (BS_MAP_PLANES*2*w->maps->used+sky+1>limit/sizeof(V4))
     return "Vulkan lighting table exceeds storage buffer range";
@@ -167,10 +187,14 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
   size_t fa_bytes=has_fa ? (size_t)FogAirExtWords*4u : 0u;
   bool has_ext=world_has_mat_ext(w,bits) || has_fa;
   size_t ext_bytes=has_ext ? (size_t)w->count*16u : 0;
+  bool has_mov=(bits&MovingOn)!=0u;
+  size_t mov_bytes=has_mov ? (((size_t)w->count*4u+15u)&~(size_t)15u) : 0u;
   if (limit<sizeof(Batch) || tail>limit-sizeof(Batch) ||
       fa_bytes>limit-sizeof(Batch)-tail ||
       ext_bytes>limit-sizeof(Batch)-tail-fa_bytes ||
-      (has_ext && (tail+fa_bytes)/4>UINT32_MAX))
+      mov_bytes>limit-sizeof(Batch)-tail-fa_bytes-ext_bytes ||
+      (has_ext && (tail+fa_bytes)/4>UINT32_MAX) ||
+      (has_mov && (tail+fa_bytes+ext_bytes)/4>UINT32_MAX))
     return "Vulkan light tree exceeds storage buffer range";
   return NULL;
 }
@@ -211,8 +235,11 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
   size_t fa_bytes=has_fa ? (size_t)FogAirExtWords*4u : 0u;
   bool has_ext=world_has_mat_ext(w,bits) || has_fa;
   size_t ext_bytes=has_ext ? (size_t)w->count*16u : 0;
-  size_t cam_bytes=sizeof(Batch)+tail+fa_bytes+ext_bytes;
-  Batch b={.width=e->width,.height=e->height,.mode=e->control|(e->guide ? 0x80000000u : 0u),.count=max_samples(w),
+  bool has_mov=(bits&MovingOn)!=0u;
+  size_t mov_bytes=has_mov ? (((size_t)w->count*4u+15u)&~(size_t)15u) : 0u;
+  size_t cam_bytes=sizeof(Batch)+tail+fa_bytes+ext_bytes+mov_bytes;
+  Batch b={.width=e->width,.height=e->height,.top=has_mov ? (uint32_t)((tail+fa_bytes+ext_bytes)/4) : 0u,
+    .mode=e->control|(e->guide ? 0x80000000u : 0u),.count=max_samples(w),
     .stellar=w->stellar ? 1u : 0u,.orbit=w->orbit ? (uint32_t)(w->orbit-w->objects) : UINT32_MAX,
     .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.light_tree=lt ? 1u : 0u,.env_p=w->env_p,
     .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
@@ -251,6 +278,14 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
       memcpy(slot+12,&dtc,4);
     }
   }
+  if (has_mov) {
+    uint32_t *dst=(uint32_t *)((char *)v->frame.host+sizeof b+tail+fa_bytes+ext_bytes);
+    memset(dst,0xff,mov_bytes);
+    for (unsigned j=0;j<w->count;j++) {
+      const Object *o=w->objects+j;
+      if (o->mask && bs_vk_obj_moving(o)) dst[j]=v->geo.meshes[o->mesh].bvh_root;
+    }
+  }
   DrawPacket *objects=(DrawPacket *)((char *)v->frame.host+cam_bytes);
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
@@ -259,6 +294,7 @@ static const char *frame(Vulkan *v,const Exposure *e,size_t count,size_t read_by
     // span flags in mask: traversal already uses the mask from the TLAS.
     DrawPacket d={.m=o->m,.mesh=s.index,.mask=s.count,.span=s.start,
                   .light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0};
+    if (bs_vk_static_regolith(o)) d.m.close_origin.w=0.f;
     d.nx.xyz=o->dual.x; d.nx.w=o->area;
     d.ny.xyz=o->dual.y; d.ny.w=o->pmf;
     d.nz.xyz=o->dual.z; d.nz.w=o->cdf;

@@ -195,12 +195,21 @@ vec3 detailGrain(inout Surface s,Object m,vec3 p,float width,bool hasDom,Domain 
     }
     return slope*(amplitude*strength*.5);
 }
-void applyDetail(inout Surface s,Object m,vec3 lp,vec2 st,vec2 u,vec2 v,vec3 ab,vec3 ac,
+vec3 rollGrain(Object m,vec3 p,mat3 b,float t) {
+    vec3 d=m.closeOffset.xyz-m.offset.xyz;
+    float travel=sqrt(sq(d.x)+sq(d.z)),radius=length(b[0]);
+    if (travel<=1.e-7 || radius<=1.e-7) return p;
+    vec3 axis=(vec3(d.z,0.,-d.x)*b)/(radius*travel);
+    float angle=-t*travel/radius,c=cos(angle);
+    return c*p+sin(angle)*cross(axis,p)+(1.-c)*dot(axis,p)*axis;
+}
+void applyDetail(inout Surface s,Object m,mat3 tr,vec3 lp,vec2 st,vec2 u,vec2 v,vec3 ab,vec3 ac,
                  vec3 rd,float width,mat3 frame,mat3 f,bool source,Domain dom,
                  float baseCoatRough,float wetTex,inout vec3 bump) {
     if (m.finish.y>0. || m.detail.w>0.) {
         float pitch=source ? domainWidth(dom,ab,ac,rd,width,frame) : width;
         vec3 p=(source ? dom.p : lp)*m.detail.x;
+        if (hasMoving && m.closeOffset.w==2. && (m.cone.w==3. || m.cone.w==7.)) p=rollGrain(m,p,tr,rayTime);
         bool inst=m.finish.w==0.;
         if (inst && m.cone.w==7.) detailAgate(s,p,pitch*m.detail.x,m.finish.y);
         else if (inst && m.cone.w==8.) {

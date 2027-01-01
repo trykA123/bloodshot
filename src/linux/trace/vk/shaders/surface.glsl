@@ -65,7 +65,7 @@ float fiberExit(Surface s,uint id,Ray r,float end,uint mask) {
     if (h.id!=id) return 0.;
     uvec3 ix=corners(h.id,h.tri);
     Object m=objects[h.id];
-    mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
+    mat3 tr=poseAt(m,rayTime).basis;
     vec3 tg=unit(cross(tr*(vertices[ix.y].a.xyz-vertices[ix.x].a.xyz),
                        tr*(vertices[ix.z].a.xyz-vertices[ix.x].a.xyz)));
     if ((dot(tg,r.d)<0.)==(radius>0.)) return 0.;
@@ -75,10 +75,11 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
     Object m=objects[h.id];
     uvec3 ix=corners(h.id,h.tri);
     Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
-    mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
+    Pose mp=poseAt(m,rayTime);
+    mat3 tr=mp.basis;
     vec3 ab=tr*(b.a.xyz-a.a.xyz),ac=tr*(c.a.xyz-a.a.xyz);
     vec3 g=unit(cross(ab,ac)),gRaw=g;
-    vec3 n=normalAt(m,a,b,c,h.uv,g),nRaw=n;
+    vec3 n=normalAt(mp.dual,a,b,c,h.uv,g),nRaw=n;
     bool front=dot(n,r.d)<=0.;
     if (!front) n=-n;
     if (dot(g,r.d)>0.) g=-g;
@@ -90,7 +91,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
     vec3 werr=abs(tr[0])*span.x+abs(tr[1])*span.y+abs(tr[2])*span.z;
     float err=dot(abs(g),werr)/524288.;
     vec2 stHit=st+h.uv.x*u+h.uv.y*v;
-    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,0.,1.,width,err,front,n,vec2(1,0),vec2(0));
+    Surface s=Surface(f,f,mp.origin+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,0.,m.emit.w,0.,1.,width,err,front,n,vec2(1,0),vec2(0));
     vec2 paint=vec2(0);
     bool painted=hasPaint && (m.mask&0x40000000u)!=0u;
     Domain dom=Domain(vec3(0),vec3(0),vec3(0),vec3(0),vec3(0));
@@ -220,7 +221,7 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster,bool allowPom) 
         } else s.coatRough=sqrt(saturate(sq(s.coatRough)+coatVar));
     }
     if (hasDetail)
-        applyDetail(s,m,lp,stHit,u,v,ab,ac,r.d,width,frame,f,painted,dom,baseCoatRough,wetTex,bump);
+        applyDetail(s,m,tr,lp,stHit,u,v,ab,ac,r.d,width,frame,f,painted,dom,baseCoatRough,wetTex,bump);
     if ((hasMaps || hasDetail) && dot(bump,bump)>0.) {
         vec3 tilted=unit(n+bump);
         if (dot(tilted,r.d)<-1.e-5) s.axes=tangent(tilted,f[0],f[1]);

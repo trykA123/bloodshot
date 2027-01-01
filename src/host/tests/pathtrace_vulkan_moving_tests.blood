@@ -1,0 +1,254 @@
+/// Hermetic CPU-vs-Vulkan parity tests for moving instances (`moving_instance`,
+/// `moving_instance_trs`, `rolling_sphere`, moving alpha cutout, moving glass/mist/regolith,
+/// and moving bead inside thin-walled glass with denoiser).
+namespace bloodshot
+
+priv const VK_MOVING_BIT: u32 = 2147483648u32
+
+priv fn vk_moving_spawn(group: str, mode: str, dir: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let out = reexec_self_with_env(
+        [
+            "BLOODSHOT_VK_P10_ROLE", "BLOODSHOT_VK_P10_DIR",
+            "BLOODSHOT_TRACE", "BLOODSHOT_GPU_INFO", "BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV",
+        ],
+        [
+            ("BLOODSHOT_VK_P10_ROLE", "moving:${group}:${mode}"),
+            ("BLOODSHOT_VK_P10_DIR", dir.clone()),
+            ("BLOODSHOT_TRACE", mode.clone()),
+            ("BLOODSHOT_GPU_INFO", "1"),
+        ],
+    )?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        let msg = "vulkan moving child '${group}:${mode}' failed: ${out.stderr} ${out.stdout}"
+        std.sys.Stdio.eprintln(msg)
+        fail err(ErrorKind.Host, msg)
+    }
+    if mode == "vulkan" {
+        assert !out.stderr.contains("vulkan unavailable")
+        assert out.stderr.contains("trace: vulkan ")
+    }
+    out.stderr
+}
+
+priv fn vk_moving_render_cases(dir: str, mode: str)
+    needs { Host, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.45, 3))
+    let slab = g.add(Mesh3D.slab(v3(0.85, 0.35, 0.35), 0.04))
+    let flask = g.add(Mesh3D.sphere(0.95, 3))
+    let mask = g.image(2u32, 2u32, [
+        255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 255u8,
+        0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    ])?
+    let glow = g.image(2u32, 2u32, [
+        240u8, 35u8, 45u8, 255u8, 190u8, 20u8, 30u8, 255u8,
+        160u8, 18u8, 28u8, 255u8, 255u8, 55u8, 65u8, 255u8,
+    ])?
+
+    let cam = Camera3D { eye: v3(0.0, 0.25, 3.2), target: v3(0.0, 0.0, 0.0), focus_distance: 3.2, fov_y_deg: 36.0 }
+    let cam_close = Camera3D { eye: v3(0.28, 0.32, 3.0), target: v3(0.08, -0.04, 0.0), focus_distance: 3.0, fov_y_deg: 38.0 }
+
+    // 0. Static control: MovingOn must stay off.
+    let s0 = Scene3D {}
+    s0.begin(cam, Trace3D { sample_key: .Some(1200u64), spp: 16u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.15, 0.2, 0.25) })
+    s0.instance(ball, Transform3D.at(v3(-0.35, 0.0, 0.0)), Material3D { albedo: v3(0.8, 0.22, 0.16), roughness: 0.35, base_ior: 1.45 })
+    s0.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.5)).scaled(6.0, 6.0, 1.0), Material3D { albedo: v3(0.35, 0.38, 0.42), roughness: 0.85 })
+    s0.directional(panel, v3(-0.4, -0.6, -0.6928), 0.5, v3(3.2, 3.0, 2.6))
+    save_parity_case(dir, mode, "moving_static_ctrl", g, s0, 20u32, 20u32)?
+
+    // 1. moving_instance: translation + non-uniform scale + mild tilt + static/moving shared mesh + moving shadow.
+    let s1 = Scene3D {}
+    s1.begin(cam, Trace3D { sample_key: .Some(1201u64), spp: 24u32, bounces: 3u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.15, 0.2, 0.25) })
+    s1.moving_instance(
+        ball,
+        Transform3D.at(v3(-0.35, 0.0, 0.0)).scaled(0.9, 1.15, 0.9),
+        Transform3D.at(v3(0.45, 0.12, 0.15)).scaled(1.1, 0.85, 1.0).yaw(0.25),
+        Material3D { albedo: v3(0.8, 0.22, 0.16), roughness: 0.3, base_ior: 1.45, clearcoat: 0.5, coat_roughness: 0.1 },
+    )
+    // Share `ball` with a static instance in the same scene to verify static BLAS + moving Rope-BVH coexist.
+    s1.instance(ball, Transform3D.at(v3(-0.95, -0.25, -0.4)).scaled(0.5, 0.5, 0.5), Material3D { albedo: v3(0.2, 0.65, 0.75), roughness: 0.4 })
+    s1.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.5)).scaled(6.0, 6.0, 1.0), Material3D { albedo: v3(0.35, 0.38, 0.42), roughness: 0.85 })
+    s1.directional(panel, v3(-0.4, -0.6, -0.6928), 0.5, v3(3.2, 3.0, 2.6))
+    save_parity_case(dir, mode, "moving_affine", g, s1, 20u32, 20u32)?
+
+    // 2. moving_instance_trs: 135-degree rotation (9-keyframe SLERP, shear-free) + moving camera.
+    let s2 = Scene3D {}
+    s2.begin_shutter(cam, cam_close, Trace3D { sample_key: .Some(1202u64), spp: 24u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.18, 0.22, 0.28) })
+    s2.moving_instance_trs(
+        slab,
+        Transform3D.at(v3(-0.2, -0.05, 0.1)).yaw(-0.4).pitch(0.15),
+        Transform3D.at(v3(0.25, 0.08, 0.0)).yaw(1.95).pitch(-0.6).scaled(1.15, 0.9, 1.0),
+        Material3D { albedo: v3(0.75, 0.58, 0.22), metallic: 0.8, roughness: 0.25 },
+    )
+    s2.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.6)).scaled(6.0, 6.0, 1.0), Material3D { albedo: v3(0.28, 0.32, 0.38), roughness: 0.8 })
+    s2.directional(panel, v3(0.45, -0.55, -0.7035), 0.5, v3(3.5, 3.2, 2.8))
+    save_parity_case(dir, mode, "moving_trs_cam", g, s2, 20u32, 20u32)?
+
+    // 3. rolling_sphere: BS_MOTION_ROLLING with agate procedural grain rolling.
+    let s3 = Scene3D {}
+    s3.begin(cam, Trace3D { sample_key: .Some(1203u64), spp: 24u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.2, 0.22, 0.26) })
+    s3.rolling_sphere(
+        ball,
+        Transform3D.at(v3(-0.45, 0.0, 0.0)),
+        v3(0.45, 0.0, 0.25),
+        Material3D {
+            albedo: v3(0.72, 0.55, 0.42), roughness: 0.25, base_ior: 1.5,
+            grain: .Agate, texture_strength: 0.85, texture_scale: 3.0,
+        },
+    )
+    s3.directional(panel, v3(-0.3, -0.6, -0.7416), 0.5, v3(3.0, 2.9, 2.7))
+    save_parity_case(dir, mode, "moving_rolling", g, s3, 20u32, 20u32)?
+
+    // 4a. Moving alpha-cutout panel (distinct 0/1 mask with 0.51 cutoff).
+    let s4a = Scene3D {}
+    s4a.begin(cam, Trace3D { sample_key: .Some(1204u64), spp: 24u32, bounces: 3u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.15, 0.18, 0.24) })
+    s4a.moving_instance(
+        panel,
+        Transform3D.at(v3(-0.35, 0.0, 0.4)).scaled(1.1, 1.1, 1.0),
+        Transform3D.at(v3(0.35, 0.0, 0.4)).scaled(1.1, 1.1, 1.0),
+        Material3D { albedo: v3(0.9, 0.3, 0.2), roughness: 0.5, alpha_map: mask, alpha_cutoff: 0.51 },
+    )
+    s4a.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.6)).scaled(6.0, 6.0, 1.0), Material3D { albedo: v3(0.25, 0.55, 0.75), roughness: 0.8 })
+    s4a.directional(panel, v3(-0.2, -0.4, -0.8944), 0.0, v3(3.0, 3.0, 3.0))
+    save_parity_case(dir, mode, "moving_cutout", g, s4a, 20u32, 20u32)?
+
+    // 4b. Moving Mist3D pocket.
+    let s4b = Scene3D {}
+    s4b.begin(cam, Trace3D { sample_key: .Some(1207u64), spp: 16u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.15, 0.18, 0.24) })
+    s4b.mist(panel, Transform3D.at(v3(-0.4, 0.0, 0.8)).scaled(0.9, 0.9, 0.6), Mist3D {
+        extinction: v3(0.7, 0.9, 1.2), source: v3(0.9, 0.5, 0.2), travel: v3(0.8, 0.0, 0.0),
+    })
+    s4b.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.6)).scaled(6.0, 6.0, 1.0), Material3D { albedo: v3(0.25, 0.55, 0.75), roughness: 0.8 })
+    s4b.directional(panel, v3(-0.2, -0.4, -0.8944), 0.0, v3(3.0, 3.0, 3.0))
+    save_parity_case(dir, mode, "moving_mist", g, s4b, 20u32, 20u32)?
+
+    // 5. Moving dielectric glass with transparent shadows + moving regolith backdrop.
+    let s5 = Scene3D {}
+    s5.begin(cam, Trace3D { sample_key: .Some(1205u64), spp: 24u32, bounces: 6u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.15, 0.18, 0.24) })
+    s5.moving_instance(
+        slab,
+        Transform3D.at(v3(-0.35, 0.0, 0.45)),
+        Transform3D.at(v3(0.35, 0.0, 0.45)),
+        Material3D { albedo: v3(0.95, 0.98, 1.0), ior: 1.5, transmission: 1.0, transparent_shadows: true, sigma_a: v3(0.2, 0.8, 1.4) },
+    )
+    s5.regolith(
+        ball,
+        Transform3D.at(v3(-0.3, -0.1, -0.8)).scaled(1.4, 1.4, 1.4),
+        Transform3D.at(v3(0.3, 0.1, -0.8)).scaled(1.4, 1.4, 1.4),
+        0.65,
+        Material3D { albedo: v3(0.6, 0.58, 0.55), roughness: 0.85 },
+    )
+    s5.directional(panel, v3(-0.25, -0.35, -0.9028), 0.5, v3(3.5, 3.3, 3.0))
+    save_parity_case(dir, mode, "moving_glass_regolith", g, s5, 20u32, 20u32)?
+
+    // 6. Transfusion-style moving glossy emissive bead inside thin-walled glass flask with denoise + moving camera.
+    let s6 = Scene3D {}
+    s6.begin_shutter(
+        cam,
+        cam_close,
+        Trace3D {
+            sample_key: .Some(1206u64), spp: 16u32, bounces: 4u32, split_glass: true,
+            denoise_passes: 2u32, coverage_filter: 0.65, firefly_limit: 1.3, filter_glossy: 2.0,
+            environment: v3(0.05, 0.06, 0.08), zenith: v3(0.12, 0.14, 0.17), exposure: 1.12,
+        },
+    )
+    s6.instance(flask, Transform3D {}, Material3D {
+        albedo: v3(1.0, 1.0, 1.0), ior: 1.47, thin_thickness: 0.003,
+        transmission: 1.0, roughness: 0.0, transparent_shadows: true,
+        sigma_a: v3(3.2, 1.3, 0.8), specular_weight: 0.79,
+    })
+    s6.moving_instance(
+        ball,
+        Transform3D.at(v3(0.0, 0.28, 0.0)).scaled(0.32, 0.45, 0.32),
+        Transform3D.at(v3(0.0, -0.22, 0.0)).scaled(0.36, 0.38, 0.36),
+        Material3D {
+            albedo_map: glow, albedo: v3(0.48, 0.48, 0.48), roughness: 0.115, base_ior: 1.34,
+            emissive_map: glow, emission: v3(0.84, 0.84, 0.84),
+            clearcoat: 0.87, coat_roughness: 0.065, coat_ior: 1.46,
+        },
+    )
+    s6.area_light(panel, v3(-1.4, 1.2, 1.2), v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 0.7, 1.1, v3(8.0, 7.2, 6.4))
+    save_parity_case(dir, mode, "moving_transfusion_bead", g, s6, 24u32, 24u32)?
+}
+
+test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere match Linux CPU" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if (std.sys.Env.var("BLOODSHOT_VK_MATEXT_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_SURF3_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_MM4_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_PAS5_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_PDR6_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_P7_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_P8_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_P9_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_DENOISE_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_PARITY_ROLE") ?? "").len() > 0 { return }
+        // Share BLOODSHOT_VK_P10_ROLE's sibling-test guard with a distinct "moving:" prefix.
+        let role = std.sys.Env.var("BLOODSHOT_VK_P10_ROLE") ?? ""
+        if role.len() == 0 && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        if role.len() > 0 {
+            if !role.starts_with("moving:") { return }
+            let dir = std.sys.Env.var("BLOODSHOT_VK_P10_DIR") ?? ""
+            if role.starts_with("moving:all:") { vk_moving_render_cases(dir, role[11..role.len()])? }
+            return
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("vk-moving")
+        let dir = "target/vk_moving_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let _ = vk_moving_spawn("all", "cpu", dir)?
+        let vk_log = vk_moving_spawn("all", "vulkan", dir)?
+
+        // Static control must NOT set MovingOn; all moving scenes MUST set MovingOn.
+        let ctrl_bits = parse_vulkan_variant(vk_log, "moving_static_ctrl") ?? VK_MOVING_BIT
+        assert (ctrl_bits & VK_MOVING_BIT) == 0u32
+        check_vulkan_parity(dir, "moving_static_ctrl", 5.0e-4, 1.0e-4)?
+
+        for name in [
+            "moving_affine", "moving_trs_cam", "moving_rolling",
+            "moving_mist", "moving_glass_regolith", "moving_transfusion_bead",
+        ] {
+            let bits = parse_vulkan_variant(vk_log, name) ?? 0u32
+            assert (bits & VK_MOVING_BIT) == VK_MOVING_BIT
+            check_vulkan_parity(dir, name, 2.0e-3, 3.0e-4)?
+        }
+        // Linear hardware sampler 8-bit sub-texel quantization can flip 1 sample of 24 right on a 2x2 bilinear cutout contour.
+        let cut_bits = parse_vulkan_variant(vk_log, "moving_cutout") ?? 0u32
+        assert (cut_bits & VK_MOVING_BIT) == VK_MOVING_BIT
+        check_vulkan_parity(dir, "moving_cutout", 3.5e-2, 2.5e-3)?
+        // Confirm cutout opens holes revealing the blue backdrop behind the red moving panel.
+        let mc = openpbr_mean(read_le_floats("${dir}/vulkan_moving_cutout.bin")?)
+        assert mc.x > 0.08 && mc.z > 0.15
+
+        // Confirm moving_affine visibly differs from static control (motion blur occurred).
+        assert max_rgb_delta(
+            read_le_floats("${dir}/vulkan_moving_affine.bin")?,
+            read_le_floats("${dir}/vulkan_moving_static_ctrl.bin")?,
+        ) > 0.1f32
+
+        // Confirm deforming shutter_mesh still fails closed on Vulkan.
+        let gd = Geometry3D {}
+        let base = Mesh3D.panel()
+        let moved: Vec<V3> = []
+        for p in base.positions { moved.push(p.add(v3(0.2, 0.0, 0.0))) }
+        let empty: [V3; 0] = []
+        let dm = gd.shutter_mesh(move base, moved.view_of(), empty)?
+        let sd = Scene3D {}
+        sd.begin(
+            Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 30.0 },
+            Trace3D { sample_key: .Some(1299u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 },
+        )
+        sd.instance(dm, Transform3D {}, Material3D {})
+        let rejected = try {
+            let _ = trace_size(gd, sd, 4u32, 4u32)?
+            false
+        } catch {
+            Error { kind: _, detail } => detail.contains("motion blur")
+        }
+        assert rejected
+    }
+}

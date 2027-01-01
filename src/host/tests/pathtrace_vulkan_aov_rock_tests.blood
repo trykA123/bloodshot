@@ -398,21 +398,16 @@ test "bloodshot: Vulkan matte AOV, eye-media AOVs, and terrain/regolith match Li
         let sky10 = decode_exr_rgba("${e_vk}/f10_sky.exr")?
         assert openpbr_mean(vol10.rgba).x > 0.01 && openpbr_mean(sky10.rgba).z > 0.01
 
-        // Moving regolith remains rejected as a moving instance on Vulkan.
+        // Moving regolith runs natively on Vulkan (parity tested in pathtrace_vulkan_moving_tests).
         let gr = Geometry3D {}
         let pr = gr.add(Mesh3D.panel())
         let sr = Scene3D {}
         sr.begin(
             Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 30.0 },
-            Trace3D { sample_key: .Some(1199u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 },
+            Trace3D { sample_key: .Some(1199u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, environment: v3(0.2, 0.2, 0.2) },
         )
-        sr.regolith(pr, Transform3D {}, Transform3D.at(v3(0.5, 0.0, 0.0)), 1.0, Material3D {})
-        let rejected = try {
-            let _ = trace_size(gr, sr, 4u32, 4u32)?
-            false
-        } catch {
-            Error { kind: _, detail } => detail.contains("moving instances")
-        }
-        assert rejected
+        sr.regolith(pr, Transform3D {}, Transform3D.at(v3(0.5, 0.0, 0.0)), 1.0, Material3D { albedo: v3(0.6, 0.6, 0.6), roughness: 0.8 })
+        let rm = trace_size(gr, sr, 4u32, 4u32)?
+        assert openpbr_mean(rm).x > 0.01
     }
 }

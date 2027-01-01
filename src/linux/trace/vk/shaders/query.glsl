@@ -2,6 +2,7 @@
 // instances stay on the fixed-function path. Only cutouts and a point
 // light with an explicitly excluded housing need candidate inspection.
 uint coverageSeed;
+float rayTime;
 uvec3 corners(uint id,uint tri) {
     uint i=objects[id].mesh+3u*tri;
     return objects[id].span+uvec3(indices[i],indices[i+1u],indices[i+2u]);
@@ -45,14 +46,15 @@ bool covered(uint id,uint tri,vec2 q,Ray r) {
 bool triHitBehind(uint id,uint tri,Ray r) {
     uvec3 ix=corners(id,tri);
     vec3 p0=vertices[ix.x].a.xyz,p1=vertices[ix.y].a.xyz,p2=vertices[ix.z].a.xyz;
-    mat3 tr=mat3(objects[id].x.xyz,objects[id].y.xyz,objects[id].z.xyz);
+    Pose mp=poseAt(objects[id],rayTime);
+    mat3 tr=mp.basis;
     vec3 e0=tr*(p1-p0),e1=tr*(p2-p1),e2=tr*(p0-p2);
     float l0=dot(e0,e0),l1=dot(e1,e1),l2=dot(e2,e2);
     vec3 ng,ap;
     if (l0>=l1 && l0>=l2) { ng=cross(e1,e2); ap=p2; }
     else if (l1>=l2) { ng=cross(e2,e0); ap=p0; }
     else { ng=cross(e0,e1); ap=p1; }
-    vec3 rel=tr*ap+(objects[id].offset.xyz-r.o);
+    vec3 rel=tr*ap+(mp.origin-r.o);
     float dn=dot(r.d,ng),num=dot(rel,ng);
     if (!(abs(dn)>=1.e-30 && abs(dn)<1.e30 && abs(num)<1.e30)) return false;
     return num==0. || (num<0.)!=(dn<0.);
@@ -60,13 +62,102 @@ bool triHitBehind(uint id,uint tri,Ray r) {
 float nextRayT(float t) {
     return t<1.1754944e-38 ? 1.1754944e-38 : uintBitsToFloat(floatBitsToUint(t)+1u);
 }
+// Canonical endpoint order keeps shared edges strictly antisymmetric under FMA.
+float wtEdge(vec2 p,vec2 q) {
+    if (all(equal(p,q))) return 0.;
+    bool flip=(p.x>q.x) || (p.x==q.x && p.y>q.y);
+    vec2 a=flip ? q : p,b=flip ? p : q;
+    float e=a.x*b.y-a.y*b.x;
+    return flip ? -e : e;
+}
+// Plane-equation hit distance from the two shortest edges avoids cancellation
+// in Woop's sheared-z sum on wide or high-aspect-ratio triangles.
+float triPlaneT(vec3 d,vec3 v0,vec3 v1,vec3 v2,vec3 a,vec3 b,vec3 c,float fallback) {
+    vec3 e0=v1-v0,e1=v2-v1,e2=v0-v2;
+    float l0=dot(e0,e0),l1=dot(e1,e1),l2=dot(e2,e2);
+    vec3 ng=cross(e0,e1),p=b;
+    if (l0>=l1 && l0>=l2) { ng=cross(e1,e2); p=c; }
+    else if (l1>=l2) { ng=cross(e2,e0); p=a; }
+    float dn=dot(d,ng),num=dot(p,ng);
+    if (abs(dn)>=1.e-30 && abs(dn)<1.e30 && abs(num)<1.e30) return num/dn;
+    return fallback;
+}
+bool movingHit(uint id,Ray r,float tmin,inout float bestT,uint skip,bool anyHit,
+               inout bool skipped,out vec2 bestUv,out uint bestTri) {
+    bestUv=vec2(0); bestTri=none;
+    uint cur=cam.tree[cam.top+id];
+    if (cur==none) return false;
+    Object m=objects[id];
+    Pose mp=poseAt(m,rayTime);
+    vec3 o=(r.o-mp.origin)*mp.dual;
+    vec3 d=r.d*mp.dual;
+    vec3 invD=1./mix(vec3(1.e-30),d,greaterThan(abs(d),vec3(1.e-30)));
+    vec3 ad=abs(d);
+    uint kz=ad.x>=ad.y && ad.x>=ad.z ? 0u : (ad.y>=ad.z ? 1u : 2u);
+    uint kx=kz==2u ? 0u : kz+1u;
+    uint ky=kx==2u ? 0u : kx+1u;
+    float dz=d[kz];
+    if (dz==0.) return false;
+    if (dz<0.) { uint tmp=kx; kx=ky; ky=tmp; }
+    float sz=1./dz,sx=d[kx]*sz,sy=d[ky]*sz;
+    bool isSkip=skip!=0u && m.finish.w==0. && ((uint(m.offset.w)>>1)&255u)==skip;
+    bool hitAny=false;
+    while (cur!=none) {
+        vec3 lo=vec3(uintBitsToFloat(indices[cur]),uintBitsToFloat(indices[cur+1u]),uintBitsToFloat(indices[cur+2u]));
+        uint list=indices[cur+3u];
+        vec3 hi=vec3(uintBitsToFloat(indices[cur+4u]),uintBitsToFloat(indices[cur+5u]),uintBitsToFloat(indices[cur+6u]));
+        uint esc=indices[cur+7u];
+        vec3 p0=(lo-o)*invD,p1=(hi-o)*invD;
+        if (max(tmin,peak(min(p0,p1)))>min(bestT,-peak(-max(p0,p1)))*1.0000004) {
+            cur=esc; continue;
+        }
+        if (list==none) { cur+=8u; continue; }
+        cur=esc;
+        uint cnt=indices[list];
+        for (uint j=0u;j<cnt;j++) {
+            uint tri=indices[list+1u+j];
+            uvec3 ix=corners(id,tri);
+            vec3 v0=vertices[ix.x].a.xyz,v1=vertices[ix.y].a.xyz,v2=vertices[ix.z].a.xyz;
+            vec3 va=v0-o,vb=v1-o,vc=v2-o;
+            vec2 pa=vec2(va[kx]-sx*va[kz],va[ky]-sy*va[kz]);
+            vec2 pb=vec2(vb[kx]-sx*vb[kz],vb[ky]-sy*vb[kz]);
+            vec2 pc=vec2(vc[kx]-sx*vc[kz],vc[ky]-sy*vc[kz]);
+            float u0=wtEdge(pc,pb),u1=wtEdge(pa,pc),u2=wtEdge(pb,pa);
+            if ((u0<0. || u1<0. || u2<0.) && (u0>0. || u1>0. || u2>0.)) continue;
+            float det=u0+u1+u2;
+            if (det==0.) continue;
+            float tw=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
+            float dist=triPlaneT(d,v0,v1,v2,va,vb,vc,tw);
+            if (!(dist>=tmin && dist<=bestT)) continue;
+            if (dist==bestT && (!hitAny || tri>=bestTri)) continue;
+            vec2 uv=vec2(u1/det,u2/det);
+            if (!covered(id,tri,uv,r)) continue;
+            if (isSkip) { skipped=true; return false; }
+            bestT=dist; bestUv=uv; bestTri=tri; hitAny=true;
+            if (anyHit) return true;
+        }
+    }
+    return hitAny;
+}
 Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,inout bool skipped) {
     rayQueryEXT query;
     uint flags=anyHit ? gl_RayFlagsTerminateOnFirstHitEXT : 0u;
     if (skip!=0u) flags|=gl_RayFlagsNoOpaqueEXT;
     rayQueryInitializeEXT(query,scene,flags,mask,r.o,start,r.d,end);
+    vec2 aabbUv=vec2(0);
+    uint aabbTri=none;
     while (rayQueryProceedEXT(query)) {
         uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
+        if (hasMoving && rayQueryGetIntersectionTypeEXT(query,false)==gl_RayQueryCandidateIntersectionAABBEXT) {
+            float curT=rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT
+                       ? end : rayQueryGetIntersectionTEXT(query,true);
+            vec2 uv; uint tri;
+            if (movingHit(id,r,start,curT,skip,anyHit,skipped,uv,tri)) {
+                rayQueryGenerateIntersectionEXT(query,curT);
+                aabbUv=uv; aabbTri=tri;
+            }
+            continue;
+        }
         if (!covered(id,rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
                      rayQueryGetIntersectionBarycentricsEXT(query,false),r)) continue;
         if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
@@ -75,8 +166,12 @@ Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,ino
         }
         rayQueryConfirmIntersectionEXT(query);
     }
-    if (rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT)
+    uint hitType=rayQueryGetIntersectionTypeEXT(query,true);
+    if (hitType==gl_RayQueryCommittedIntersectionNoneEXT)
         return Hit(end,vec2(0),none,none);
+    if (hasMoving && hitType==gl_RayQueryCommittedIntersectionGeneratedEXT)
+        return Hit(rayQueryGetIntersectionTEXT(query,true),aabbUv,
+                   rayQueryGetIntersectionInstanceCustomIndexEXT(query,true),aabbTri);
     return Hit(rayQueryGetIntersectionTEXT(query,true),rayQueryGetIntersectionBarycentricsEXT(query,true),
                rayQueryGetIntersectionInstanceCustomIndexEXT(query,true),rayQueryGetIntersectionPrimitiveIndexEXT(query,true));
 }
@@ -104,10 +199,10 @@ Hit traceRay(Ray r,uint mask,float start,float end,uint skip,bool anyHit) {
 }
 
 vec3 normalOf(Vertex v) { return vec3(v.a.w,v.b.xy); }
-vec3 normalAt(Object m,Vertex a,Vertex b,Vertex c,vec2 uv,vec3 geometric) {
+vec3 normalAt(mat3 dualM,Vertex a,Vertex b,Vertex c,vec2 uv,vec3 geometric) {
     vec3 na=normalOf(a),nb=normalOf(b),nc=normalOf(c);
     vec3 n=na==nb && na==nc ? na : na*(1.-uv.x-uv.y)+nb*uv.x+nc*uv.y;
-    n=unit(mat3(m.nx.xyz,m.ny.xyz,m.nz.xyz)*n);
+    n=unit(dualM*n);
     return dot(n,n)<.5 ? geometric : n;
 }
 vec3 lastStretch(MediumStack media,float t0,float t1) {
@@ -176,7 +271,8 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
         }
         Object m=objects[h.id];
         if (hasPane && m.finish.w==-6.) {
-            float ci=saturate(abs(dot(r.d,unit(cross(m.x.xyz,m.y.xyz)))));
+            mat3 b=poseAt(m,rayTime).basis;
+            float ci=saturate(abs(dot(r.d,unit(cross(b[0],b[1])))));
             trans*=sqrt(panePlate(h.id,m,ci));
         } else if (hasPane && m.finish.w==-4.) {
             float ci=-dot(r.d,m.z.xyz);
@@ -191,9 +287,10 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
             } else {
                 uvec3 ix=corners(h.id,h.tri);
                 Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
-                mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
+                Pose mp=poseAt(m,rayTime);
+                mat3 tr=mp.basis;
                 vec3 g=unit(cross(tr*(b.a.xyz-a.a.xyz),tr*(c.a.xyz-a.a.xyz)));
-                bool front=dot(normalAt(m,a,b,c,h.uv,g),r.d)<=0.;
+                bool front=dot(normalAt(mp.dual,a,b,c,h.uv,g),r.d)<=0.;
                 uint hitPrio=objPrio(h.id);
                 uint cur=mediumTop(media);
                 bool falseB=mediumFalseBoundary(media,h.id,hitPrio,front);
@@ -231,11 +328,12 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
             } else {
                 uvec3 ix=corners(h.id,h.tri);
                 Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
-                mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
+                Pose mp=poseAt(m,rayTime);
+                mat3 tr=mp.basis;
                 vec3 g=unit(cross(tr*(b.a.xyz-a.a.xyz),tr*(c.a.xyz-a.a.xyz)));
                 float f0=sq((m.medium.w-1.)/(m.medium.w+1.));
                 trans*=1.-f0;
-                if (!(dot(normalAt(m,a,b,c,h.uv,g),r.d)<=0.)) {
+                if (!(dot(normalAt(mp.dual,a,b,c,h.uv,g),r.d)<=0.)) {
                     trans*=peak(m.medium.xyz)>0. ? exp(-m.medium.xyz*max(0.,h.t-start)) : m.base.xyz;
                 }
             }

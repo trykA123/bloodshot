@@ -259,11 +259,12 @@ uint stellarLimb(vec2 p,uint count) {
     if (cam.orbit!=none) {
         Object o=objects[cam.orbit];
         float radius=o.cone.x,relief=o.cone.y!=0. ? o.cone.y : .017*radius;
-        vec3 center=o.offset.xyz-pin.eye;
+        vec3 cMid=(hasMoving && o.closeOffset.w>0.) ? poseAt(o,.5).origin : o.offset.xyz;
+        vec3 center=cMid-pin.eye;
         float height=length(cross(center,axis))-radius;
         float width=2.*pin.slope*length(center)/float(cam.size.y);
-        // Vulkan rejects moving regolith, so orbit sweep is 0.
-        edge=abs(height)<relief+3.*width;
+        float sweep=(hasMoving && o.closeOffset.w>0.) ? .5*length(poseAt(o,1.).origin-o.offset.xyz) : 0.;
+        edge=abs(height)<relief+3.*width+sweep;
         if (edge) count=max(count,64u);
         else if (height>0.) count=min(count,2u);
     }

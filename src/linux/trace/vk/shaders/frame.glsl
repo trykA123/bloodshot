@@ -30,6 +30,7 @@ layout(constant_id=27) const bool hasFogAirExt=false;
 layout(constant_id=28) const bool hasGroups=false;
 layout(constant_id=29) const bool hasStellar=false;
 layout(constant_id=30) const bool hasFiber=false;
+layout(constant_id=31) const bool hasMoving=false;
 
 struct Object {
     vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
@@ -88,6 +89,73 @@ float copySign1(float x) { return (floatBitsToUint(x)&0x80000000u)!=0u ? -1. : 1
 struct Ray { vec3 o,d; };
 struct Hit { float t; vec2 uv; uint id,tri; };
 struct Net { uint seed,index; };
+struct Pose { mat3 basis,dual; vec3 origin; };
+vec4 srtQuat(vec3 x,vec3 y,vec3 z,out vec3 sc) {
+    float sx=length(x),sy=length(y),sz=length(z);
+    vec3 c0=x/max(sx,1.e-8),c1=y/max(sy,1.e-8),c2=z/max(sz,1.e-8);
+    if (dot(c0,cross(c1,c2))<0.) { c0=-c0; sx=-sx; }
+    sc=vec3(sx,sy,sz);
+    float tr=c0.x+c1.y+c2.z;
+    vec4 q;
+    if (tr>0.) {
+        float s=sqrt(tr+1.)*2.;
+        q=vec4((c1.z-c2.y)/s,(c2.x-c0.z)/s,(c0.y-c1.x)/s,.25*s);
+    } else if (c0.x>c1.y && c0.x>c2.z) {
+        float s=sqrt(max(0.,1.+c0.x-c1.y-c2.z))*2.;
+        q=vec4(.25*s,(c1.x+c0.y)/s,(c2.x+c0.z)/s,(c1.z-c2.y)/s);
+    } else if (c1.y>c2.z) {
+        float s=sqrt(max(0.,1.+c1.y-c0.x-c2.z))*2.;
+        q=vec4((c1.x+c0.y)/s,.25*s,(c2.y+c1.z)/s,(c2.x-c0.z)/s);
+    } else {
+        float s=sqrt(max(0.,1.+c2.z-c0.x-c1.y))*2.;
+        q=vec4((c2.x+c0.z)/s,(c2.y+c1.z)/s,.25*s,(c0.y-c1.x)/s);
+    }
+    return q*inversesqrt(max(1.e-32,dot(q,q)));
+}
+mat3 srtEval(vec4 q0,vec4 q1,vec3 s0,vec3 s1,float t) {
+    float d=dot(q0,q1);
+    vec4 q;
+    if (d>.9995) {
+        vec4 m=mix(q0,q1,t);
+        q=m*inversesqrt(max(1.e-32,dot(m,m)));
+    } else {
+        float th=acos(clamp(d,-1.,1.));
+        float inv=1./sin(th);
+        q=q0*(sin((1.-t)*th)*inv)+q1*(sin(t*th)*inv);
+    }
+    vec3 sc=mix(s0,s1,t);
+    float xx=q.x*q.x,yy=q.y*q.y,zz=q.z*q.z;
+    float xy=q.x*q.y,xz=q.x*q.z,yz=q.y*q.z;
+    float wx=q.w*q.x,wy=q.w*q.y,wz=q.w*q.z;
+    return mat3(
+        vec3(1.-2.*(yy+zz),2.*(xy+wz),2.*(xz-wy))*sc.x,
+        vec3(2.*(xy-wz),1.-2.*(xx+zz),2.*(yz+wx))*sc.y,
+        vec3(2.*(xz+wy),2.*(yz-wx),1.-2.*(xx+yy))*sc.z);
+}
+Pose poseAt(Object m,float t) {
+    if (!hasMoving || m.closeOffset.w==0.)
+        return Pose(mat3(m.x.xyz,m.y.xyz,m.z.xyz),mat3(m.nx.xyz,m.ny.xyz,m.nz.xyz),m.offset.xyz);
+    vec3 a,b,c;
+    if (m.closeOffset.w==3.) {
+        vec3 s0,s1;
+        vec4 q0=srtQuat(m.x.xyz,m.y.xyz,m.z.xyz,s0);
+        vec4 q1=srtQuat(m.closeX.xyz,m.closeY.xyz,m.closeZ.xyz,s1);
+        if (dot(q0,q1)<0.) q1=-q1;
+        float u=clamp(t,0.,1.)*8.;
+        uint seg=min(uint(u),7u);
+        float f=u-float(seg);
+        mat3 m0=srtEval(q0,q1,s0,s1,float(seg)*.125);
+        mat3 m1=srtEval(q0,q1,s0,s1,float(seg+1u)*.125);
+        a=mix(m0[0],m1[0],f); b=mix(m0[1],m1[1],f); c=mix(m0[2],m1[2],f);
+    } else {
+        a=m.x.xyz+t*(m.closeX.xyz-m.x.xyz);
+        b=m.y.xyz+t*(m.closeY.xyz-m.y.xyz);
+        c=m.z.xyz+t*(m.closeZ.xyz-m.z.xyz);
+    }
+    vec3 k=cross(b,c);
+    mat3 d=mat3(k,cross(c,a),cross(a,b))*(1./dot(a,k));
+    return Pose(mat3(a,b,c),d,m.offset.xyz+t*(m.closeOffset.xyz-m.offset.xyz));
+}
 struct Surface {
     mat3 axes,coatAxes;
     vec3 point,geometric,base,emission;

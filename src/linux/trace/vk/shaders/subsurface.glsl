@@ -31,10 +31,11 @@ bool skinReceiver(uint id,vec3 start,vec3 axis,float reach,float width,float sid
     Object m=objects[id];
     uvec3 ix=corners(id,h.tri);
     Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
-    mat3 tr=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
+    Pose mp=poseAt(m,rayTime);
+    mat3 tr=mp.basis;
     vec3 ab=tr*(b.a.xyz-a.a.xyz),ac=tr*(c.a.xyz-a.a.xyz);
     vec3 tg=unit(cross(ab,ac));
-    vec3 n=normalAt(m,a,b,c,h.uv,tg);
+    vec3 n=normalAt(mp.dual,a,b,c,h.uv,tg);
     if (dot(n,axis)*side<.66 || abs(dot(tg,axis))<.66) return false;
     vec3 g=dot(n,tg)>0. ? tg : -tg;
     bool hasMetalMap=m.emit.w>0. && (m.pbr.x!=0. || m.pbr.z!=0.);
@@ -119,11 +120,12 @@ SkinPoint tissueRandomWalk(uint id,Surface s,vec3 d,float g,float width,vec3 u,o
             gain=clamp(throughput,vec3(0),vec3(64.));
             uvec3 ix=corners(id,h.tri);
             Vertex a=vertices[ix.x],b=vertices[ix.y],c=vertices[ix.z];
-            mat3 xf=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
+            Pose mp=poseAt(m,rayTime);
+            mat3 xf=mp.basis;
             vec3 ab=xf*(b.a.xyz-a.a.xyz),ac=xf*(c.a.xyz-a.a.xyz);
             vec3 tg=unit(cross(ab,ac));
             vec3 facet=dot(tg,dir)>=0. ? tg : -tg;
-            vec3 n=normalAt(m,a,b,c,h.uv,tg);
+            vec3 n=normalAt(mp.dual,a,b,c,h.uv,tg);
             if (dot(n,facet)<0.) n=-n;
             if (hasMaps && m.maps.y!=0.) {
                 vec2 st=a.b.zw,du=b.b.zw-st,dv=c.b.zw-st,uv,dx,dy;

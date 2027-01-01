@@ -2,33 +2,37 @@
 /// CPU-only Linux. Set BLOODSHOT_TRACE=vulkan to require the live ICD tests.
 namespace bloodshot
 
-priv fn vulkan_panel(moving: bool) needs { Host } fails { Error } {
+priv fn vulkan_panel(deform: bool) needs { Host } fails { Error } {
     let g = Geometry3D {}
-    let panel = g.add(Mesh3D.panel())
+    let panel = if deform {
+        let base = Mesh3D.panel()
+        let moved: Vec<V3> = []
+        for p in base.positions { moved.push(p.add(v3(0.2, 0.0, 0.0))) }
+        let empty: [V3; 0] = []
+        g.shutter_mesh(move base, moved.view_of(), empty)?
+    } else {
+        g.add(Mesh3D.panel())
+    }
     let s = Scene3D {}
     s.begin(
         Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 },
         Trace3D { spp: 1u32, bounces: 1u32 },
     )
-    if moving {
-        s.moving_instance(panel, Transform3D {}, Transform3D.at(v3(0.2, 0.0, 0.0)), Material3D {})
-    } else {
-        s.instance(panel, Transform3D {}, Material3D {})
-    }
+    s.instance(panel, Transform3D {}, Material3D {})
     let _ = trace_size(g, s, 8u32, 8u32)?
 }
 
-test "bloodshot: forced Vulkan rejects motion before discovery and fails closed without an ICD" {
+test "bloodshot: forced Vulkan rejects deform motion before discovery and fails closed without an ICD" {
     if std.os.target_os() != 0u8 { return }
     provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } {
         if std.sys.Env.var("BLOODSHOT_VULKAN_ERROR_CHILD") is .Some(_) {
-            for moving in [true, false] {
+            for deform in [true, false] {
                 let reason = try {
-                    vulkan_panel(moving)?
+                    vulkan_panel(deform)?
                     ""
                 } catch { Error { detail, .. } => detail }
                 assert reason.contains("Vulkan")
-                if moving { assert reason.contains("moving instances") }
+                if deform { assert reason.contains("motion blur") }
             }
             return
         }

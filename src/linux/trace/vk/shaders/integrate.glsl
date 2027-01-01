@@ -29,7 +29,8 @@ float mistFilament(vec3 q,float roll,float seed) {
 }
 vec2 mistColumn(Object o,Ray r,float end,float phase) {
     mat3 dual=mat3(o.nx.xyz,o.ny.xyz,o.nz.xyz);
-    vec3 p=(r.o-o.offset.xyz)*dual,d=r.d*dual;
+    vec3 orig=(hasMoving && o.closeOffset.w>0.) ? mix(o.offset.xyz,o.closeOffset.xyz,rayTime) : o.offset.xyz;
+    vec3 p=(r.o-orig)*dual,d=r.d*dual;
     float inv=inversesqrt(max(dot(d,d),1.e-24));
     d*=inv;
     float t=dot(p,d);

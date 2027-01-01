@@ -11,6 +11,7 @@ static void destroy(Vulkan *v,Accel *a) {
 void bs_vk_free_geometry(Vulkan *v) {
   Geometry *g=&v->geo;
   destroy(v,&g->top);
+  destroy(v,&g->unit_box);
   for (unsigned i=0;i<g->count;i++) destroy(v,&g->meshes[i].tree);
   free(g->meshes);
   bs_vk_free(v,&g->vertices);
@@ -19,6 +20,7 @@ void bs_vk_free_geometry(Vulkan *v) {
   bs_vk_free(v,&g->indexCopy);
   bs_vk_free(v,&g->scratch);
   bs_vk_free(v,&g->instances);
+  bs_vk_free(v,&g->aabb);
   *g=(Geometry){0};
 }
 
@@ -31,8 +33,34 @@ static const char *upload(Vulkan *v,Buffer *src,Buffer *dst,const void *p,size_t
   return NULL;
 }
 
-static const char *bank(Vulkan *v,const Bank *b,uint64_t owner) {
+typedef struct {
+  uint32_t *words;
+  uint32_t node_off,leaf_off,end_nodes;
+} RopeEmit;
+
+static void emit_rope(RopeEmit *e,const Tree *tree,uint32_t i) {
+  Node n=tree->nodes[i];
+  uint32_t cur=e->node_off;
+  e->node_off+=8u;
+  uint32_t *dst=e->words+cur;
+  memcpy(dst,n.x,12);
+  memcpy(dst+4,n.y,12);
+  if (n.count) {
+    dst[3]=e->leaf_off;
+    e->words[e->leaf_off++]=n.count;
+    for (uint32_t k=0;k<n.count;k++)
+      e->words[e->leaf_off++]=tree->order[n.start+k];
+  } else {
+    dst[3]=UINT32_MAX;
+    emit_rope(e,tree,n.start);
+    emit_rope(e,tree,n.start+1u);
+  }
+  dst[7]=e->node_off==e->end_nodes ? UINT32_MAX : e->node_off;
+}
+
+static const char *bank(Vulkan *v,const World *w,uint64_t owner) {
   Geometry *g=&v->geo;
+  const Bank *b=w->bank;
   unsigned n=b->ns/4;
   if (g->owner!=owner) bs_vk_free_geometry(v);
   if (g->count!=n) {
@@ -45,25 +73,87 @@ static const char *bank(Vulkan *v,const Bank *b,uint64_t owner) {
     g->count=n;
     g->owner=owner;
   }
-  if (g->version==b->version) return NULL;
-  // A sampled suffix can change independently. On arbitrary edits compare
-  // against our staging copies before replacing them, so a changed mesh
-  // never evicts a different mesh whose geometry is still byte-identical.
-  bool all=g->version<b->prefix;
-  for (unsigned i=all ? 0 : n-1;i<n;i++) {
-    Bottom *m=g->meshes+i;
-    Span s=b->meshes[i].span;
-    if (m->tree.handle && (!all || memcmp(&s,&m->span,sizeof s) ||
-        memcmp((float *)g->vertexCopy.host+8ull*s.start,b->vertices+8ull*s.start,32ull*(s.count&CountMask)) ||
-        memcmp((uint32_t *)g->indexCopy.host+s.index,b->indices+s.index,4ull*s.length)))
-      destroy(v,&m->tree);
-    m->span=s;
+  bool bank_changed=g->version!=b->version;
+  bool all=bank_changed && g->version<b->prefix;
+  bool uploaded=false;
+  if (bank_changed) {
+    // A sampled suffix can change independently. On arbitrary edits compare
+    // against our staging copies before replacing them, so a changed mesh
+    // never evicts a different mesh whose geometry is still byte-identical.
+    for (unsigned i=all ? 0 : n-1;i<n;i++) {
+      Bottom *m=g->meshes+i;
+      Span s=b->meshes[i].span;
+      if (m->tree.handle && (!all || memcmp(&s,&m->span,sizeof s) ||
+          memcmp((float *)g->vertexCopy.host+8ull*s.start,b->vertices+8ull*s.start,32ull*(s.count&CountMask)) ||
+          memcmp((uint32_t *)g->indexCopy.host+s.index,b->indices+s.index,4ull*s.length)))
+        destroy(v,&m->tree);
+      m->span=s;
+      m->bvh_root=0;
+    }
+    size_t first=all ? 0 : 32ull*g->meshes[n-1].span.start;
+    BS_CHECK(upload(v,&g->vertexCopy,&g->vertices,b->vertices,first,4ull*b->packed_nv));
+    uploaded=true;
+    g->version=b->version;
   }
-  if (all) BS_CHECK(upload(v,&g->indexCopy,&g->indices,b->indices,0,4ull*b->ni));
-  size_t first=all ? 0 : 32ull*g->meshes[n-1].span.start;
-  BS_CHECK(upload(v,&g->vertexCopy,&g->vertices,b->vertices,first,4ull*b->packed_nv));
-  bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_BUILD|BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);
-  g->version=b->version;
+  bool *pack=calloc(n,sizeof *pack);
+  if (!pack) return "Vulkan moving BVH mask allocation failed";
+  bool need_pack=false;
+  for (unsigned i=0;i<w->count;i++) {
+    const Object *o=w->objects+i;
+    if (o->mask && bs_vk_obj_moving(o)) {
+      pack[o->mesh]=true;
+      if (!g->meshes[o->mesh].bvh_root) need_pack=true;
+    }
+  }
+  const char *err=NULL;
+  if (need_pack) {
+    uint64_t bvh_words=0,active_words=0;
+    for (unsigned i=0;i<n;i++) if (pack[i]) active_words+=bs_vk_mesh_bvh_words(b->meshes+i);
+    size_t lim=v->properties.limits.maxStorageBufferRange;
+    if (v->maxAllocation<lim) lim=v->maxAllocation;
+    bvh_words=active_words;
+    for (unsigned i=0;i<n;i++) {
+      if (!all && !pack[i] && g->meshes[i].bvh_root) {
+        uint64_t extra=bs_vk_mesh_bvh_words(b->meshes+i);
+        if (extra<=UINT32_MAX && (uint64_t)b->ni+bvh_words+extra<UINT32_MAX &&
+            4ull*((uint64_t)b->ni+bvh_words+extra)<=lim) {
+          pack[i]=true;
+          bvh_words+=extra;
+        }
+      }
+    }
+    uint64_t total=(uint64_t)b->ni+bvh_words;
+    if (total>=UINT32_MAX || total>SIZE_MAX/4u) { free(pack); return "Vulkan moving BVH exceeds buffer range"; }
+    bool full_idx=all || 4ull*total>g->indices.size || 4ull*total>g->indexCopy.size;
+    if ((err=bs_vk_buffer(v,&g->indexCopy,4ull*total,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true)) ||
+        (err=bs_vk_buffer(v,&g->indices,4ull*total,BS_INPUT|BS_ADDRESS|BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false))) {
+      free(pack);
+      return err;
+    }
+    uint32_t *words=g->indexCopy.host;
+    if (full_idx) memcpy(words,b->indices,4ull*b->ni);
+    uint32_t off=b->ni;
+    for (unsigned i=0;i<n;i++) {
+      if (!pack[i]) { g->meshes[i].bvh_root=0; continue; }
+      const Mesh *mesh=b->meshes+i;
+      uint32_t nodes_end=off+8u*mesh->tree.used;
+      RopeEmit re={.words=words,.node_off=off,.leaf_off=nodes_end,.end_nodes=nodes_end};
+      emit_rope(&re,&mesh->tree,0);
+      g->meshes[i].bvh_root=off;
+      off=re.leaf_off;
+    }
+    size_t copy_off=full_idx ? 0 : 4ull*b->ni;
+    VkBufferCopy copy={copy_off,copy_off,4ull*total-copy_off};
+    v->fn.CmdCopyBuffer(v->cmd,g->indexCopy.handle,g->indices.handle,1,&copy);
+    uploaded=true;
+  } else if (all) {
+    err=upload(v,&g->indexCopy,&g->indices,b->indices,0,4ull*b->ni);
+    if (err) { free(pack); return err; }
+    uploaded=true;
+  }
+  free(pack);
+  if (uploaded)
+    bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_BUILD|BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);
   return NULL;
 }
 
@@ -73,7 +163,7 @@ typedef struct {
   VkAccelerationStructureBuildRangeInfoKHR range;
 } Build;
 
-static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,size_t *scratch) {
+static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,bool aabb,size_t *scratch) {
   Geometry *g=&v->geo;
   VkAccelerationStructureGeometryKHR *shape=&b->shape;
   shape->sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -87,6 +177,12 @@ static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,si
       .vertexData.deviceAddress=g->vertices.address+32ull*span->start,
       .vertexStride=32,.maxVertex=(span->count&CountMask)-1,
       .indexType=VK_INDEX_TYPE_UINT32,.indexData.deviceAddress=g->indices.address+4ull*span->index};
+  } else if (aabb) {
+    shape->geometryType=VK_GEOMETRY_TYPE_AABBS_KHR;
+    shape->flags=0;
+    shape->geometry.aabbs=(VkAccelerationStructureGeometryAabbsDataKHR){
+      .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+      .data.deviceAddress=g->aabb.address,.stride=sizeof(VkAabbPositionsKHR)};
   } else {
     shape->geometryType=VK_GEOMETRY_TYPE_INSTANCES_KHR;
     shape->geometry.instances=(VkAccelerationStructureGeometryInstancesDataKHR){
@@ -95,7 +191,7 @@ static const char *plan(Vulkan *v,Accel *a,Build *b,Span *span,unsigned count,si
   }
   b->info=(VkAccelerationStructureBuildGeometryInfoKHR){
     .sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-    .type=span ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+    .type=(span || aabb) ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
     .flags=VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
     .mode=VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,.geometryCount=1,.pGeometries=shape};
   b->range.primitiveCount=count;
@@ -133,9 +229,30 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
   for (unsigned i=0;i<w->count;i++) {
     const Object *o=w->objects+i;
     if (!o->mask) continue;
+    if (bs_vk_obj_moving(o)) {
+      if (!g->unit_box.handle) {
+        static const VkAabbPositionsKHR unit={0.f,0.f,0.f,1.f,1.f,1.f};
+        BS_CHECK(bs_vk_buffer(v,&g->aabb,sizeof unit,BS_INPUT|BS_ADDRESS,true));
+        memcpy(g->aabb.host,&unit,sizeof unit);
+        BS_CHECK(plan(v,&g->unit_box,builds+*built,NULL,1,true,&scratch));
+        (*built)++;
+      }
+      V bmin=o->box.min,bmax=o->box.max;
+      V pad=vmax(rgb(1.e-6f),vmax(vabs(bmin),vabs(bmax))*1.e-5f);
+      bmin-=pad; bmax+=pad;
+      V ext=bmax-bmin;
+      VkAccelerationStructureInstanceKHR instance={
+        .instanceCustomIndex=i,.mask=o->mask,.accelerationStructureReference=g->unit_box.address,
+        .flags=VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR};
+      instance.transform.matrix[0][0]=ext.x; instance.transform.matrix[0][3]=bmin.x;
+      instance.transform.matrix[1][1]=ext.y; instance.transform.matrix[1][3]=bmin.y;
+      instance.transform.matrix[2][2]=ext.z; instance.transform.matrix[2][3]=bmin.z;
+      instances[count++]=instance;
+      continue;
+    }
     Bottom *m=&g->meshes[o->mesh];
     if (!m->tree.handle) {
-      BS_CHECK(plan(v,&m->tree,builds+*built,&m->span,m->span.length/3,&scratch));
+      BS_CHECK(plan(v,&m->tree,builds+*built,&m->span,m->span.length/3,false,&scratch));
       (*built)++;
     }
     VkAccelerationStructureInstanceKHR instance={
@@ -147,7 +264,7 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
     }
     instances[count++]=instance;
   }
-  BS_CHECK(plan(v,&g->top,builds+*built,NULL,count,&scratch));
+  BS_CHECK(plan(v,&g->top,builds+*built,NULL,count,false,&scratch));
   // Reuse one aligned scratch range. Each barrier protects both scratch
   // reuse and the read of completed bottom levels by the top-level build.
   size_t align=v->limits.minAccelerationStructureScratchOffsetAlignment;
@@ -173,9 +290,9 @@ static const char *record(Vulkan *v,const World *w,Build *builds,unsigned *built
 }
 
 const char *bs_vk_geometry(Vulkan *v,const World *w,uint64_t owner,unsigned *built) {
-  BS_CHECK(bank(v,w->bank,owner));
+  BS_CHECK(bank(v,w,owner));
   unsigned max=w->count<v->geo.count ? w->count : v->geo.count;
-  Build *builds=calloc(max+1ull,sizeof *builds);
+  Build *builds=calloc(max+2ull,sizeof *builds);
   if (!builds) return "Vulkan AS plan allocation failed";
   const char *error=record(v,w,builds,built);
   free(builds);

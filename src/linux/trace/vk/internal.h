@@ -37,14 +37,15 @@ typedef struct {
 typedef struct { uint32_t origin,rows,first,end; } Tile;
 static_assert(sizeof(Tile)==16);
 
-enum { Ring=8, Variants=8, BS_MAP_PLANES=16,
+enum : unsigned { Ring=8, Variants=8, BS_MAP_PLANES=16,
        MapsOn=1, GlossOn=2, GlassOn=4, CoatOn=8, SunOn=16, AlphaOn=32,
        FogOn=64, ClearShadow=128, Painted=256, HoldoutOn=512, DispersionOn=1024,
        TriOn=2048, SpecAaOn=4096, FuzzOn=8192, PomOn=16384, PrintOn=32768,
        CamMotionOn=65536, ScatterOn=131072, MistOn=262144,
        PrioOn=524288, AirOn=1048576, SkinOn=2097152, PaneOn=4194304, DetailOn=8388608,
        MatteOn=16777216, MediaOn=33554432, RockOn=67108864, FogAirExtOn=134217728,
-       GroupsOn=268435456, StellarOn=536870912, FiberOn=1073741824, Specializations=31 };
+       GroupsOn=268435456, StellarOn=536870912, FiberOn=1073741824,
+       MovingOn=2147483648u, Specializations=32 };
 typedef struct {
   VkBuffer handle;
   VkDeviceMemory memory;
@@ -60,13 +61,14 @@ typedef struct {
 typedef struct {
   Accel tree;
   Span span;
+  uint32_t bvh_root;
 } Bottom;
 typedef struct {
   uint64_t owner,version;
-  Buffer vertices,indices,vertexCopy,indexCopy,instances,scratch;
+  Buffer vertices,indices,vertexCopy,indexCopy,instances,scratch,aabb;
   Bottom *meshes;
   unsigned count;
-  Accel top;
+  Accel unit_box,top;
 } Geometry;
 typedef struct {
   uint64_t owner,version,sky_stamp;
@@ -129,6 +131,20 @@ static inline uint64_t bs_vk_hash(const void *data,size_t size) {
   uint64_t h=14695981039346656037ull;
   for (size_t j=0;j<size;j++) h=(h^p[j])*1099511628211ull;
   return h;
+}
+static inline bool bs_vk_same_v3(V a,V b) { return a.x==b.x && a.y==b.y && a.z==b.z; }
+static inline bool bs_vk_static_regolith(const Object *o) {
+  // Scene3D.regolith always writes close_origin.w == 1 even when open == close.
+  return o->m.finish.w==BS_DRAW_REGOLITH && o->m.close_origin.w==1.f &&
+         bs_vk_same_v3(o->open.b.x,o->close.b.x) && bs_vk_same_v3(o->open.b.y,o->close.b.y) &&
+         bs_vk_same_v3(o->open.b.z,o->close.b.z) && bs_vk_same_v3(o->open.o,o->close.o);
+}
+static inline bool bs_vk_obj_moving(const Object *o) {
+  return o->moves && !bs_vk_static_regolith(o);
+}
+static inline uint64_t bs_vk_mesh_bvh_words(const Mesh *m) {
+  uint64_t u=m->tree.used;
+  return 8ull*u+((u+1ull)/2ull)+(uint64_t)(m->span.length/3u);
 }
 
 #pragma GCC visibility push(hidden)

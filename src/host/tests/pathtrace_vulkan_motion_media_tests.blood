@@ -168,21 +168,16 @@ test "bloodshot: Vulkan camera motion blur, glass volume scattering, and Mist3D 
         assert max_rgb_delta(read_le_floats("${dir}/vulkan_scatter_rgb.bin")?, read_le_floats("${dir}/vulkan_scatter_control.bin")?) > 0.1f32
         let mh = openpbr_mean(read_le_floats("${dir}/vulkan_mist_holdout.bin")?)
         assert mh.x > 0.2 && mh.y == 0.0 && mh.z == 0.0
-        // Moving Mist3D (travel != 0) remains rejected as a moving instance.
-        let gr = Geometry3D {}
-        let pr = gr.add(Mesh3D.panel())
-        let sr = Scene3D {}
-        sr.begin(
+        // Moving Mist3D (travel != 0) runs natively on Vulkan (parity tested in pathtrace_vulkan_moving_tests).
+        let gm = Geometry3D {}
+        let pm = gm.add(Mesh3D.panel())
+        let sm = Scene3D {}
+        sm.begin(
             Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 30.0 },
-            Trace3D { sample_key: .Some(929u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 },
+            Trace3D { sample_key: .Some(929u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32 },
         )
-        sr.mist(pr, Transform3D {}, Mist3D { extinction: v3(1.0, 1.0, 1.0), travel: v3(0.5, 0.0, 0.0) })
-        let rejected = try {
-            let _ = trace_size(gr, sr, 4u32, 4u32)?
-            false
-        } catch {
-            Error { kind: _, detail } => detail.contains("moving instances")
-        }
-        assert rejected
+        sm.mist(pm, Transform3D {}, Mist3D { extinction: v3(1.0, 1.0, 1.0), source: v3(0.6, 0.4, 0.2), travel: v3(0.5, 0.0, 0.0) })
+        let mm = trace_size(gm, sm, 4u32, 4u32)?
+        assert openpbr_mean(mm).x > 0.01
     }
 }
