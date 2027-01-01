@@ -132,6 +132,28 @@ mat3 srtEval(vec4 q0,vec4 q1,vec3 s0,vec3 s1,float t) {
         vec3(2.*(xy-wz),1.-2.*(xx+zz),2.*(yz+wx))*sc.y,
         vec3(2.*(xz+wy),2.*(yz-wx),1.-2.*(xx+yy))*sc.z);
 }
+int wtScaleExp(float mag) {
+    int e=0;
+    if (mag<1.e-30) {
+        frexp(mag*1.8446744e19,e);
+        e-=64;
+    } else frexp(mag,e);
+    return e;
+}
+float wtPow2(float x,int e) {
+    int e1=clamp(e,-100,100);
+    e-=e1;
+    int e2=clamp(e,-100,100);
+    return ldexp(ldexp(ldexp(x,e1),e2),clamp(e-e2,-100,100));
+}
+vec2 wtPow2V2(vec2 v,int e) {
+    int e1=clamp(e,-100,100);
+    return ldexp(ldexp(v,ivec2(e1)),ivec2(e-e1));
+}
+vec3 wtPow2V3(vec3 v,int e) {
+    int e1=clamp(e,-100,100);
+    return ldexp(ldexp(v,ivec3(e1)),ivec3(e-e1));
+}
 Pose poseAt(Object m,float t) {
     float mode=m.closeOffset.w;
     if (!hasMoving || !(mode==1. || mode==2. || mode==3.))
@@ -153,9 +175,23 @@ Pose poseAt(Object m,float t) {
         b=m.y.xyz+t*(m.closeY.xyz-m.y.xyz);
         c=m.z.xyz+t*(m.closeZ.xyz-m.z.xyz);
     }
-    vec3 k=cross(b,c);
-    float det=dot(a,k);
-    mat3 d=abs(det)>1.e-30 ? mat3(k,cross(c,a),cross(a,b))*(1./det) : mat3(0.);
+    // Per-column power-of-two rescaling keeps cofactors and determinant in
+    // normal float32 range so extreme anisotropic scales (e.g. diag(2^120,
+    // 2^-65, 2^-65)) never flush cofactors to zero on Vulkan FTZ devices.
+    float ma=max(abs(a.x),max(abs(a.y),abs(a.z)));
+    float mb=max(abs(b.x),max(abs(b.y),abs(b.z)));
+    float mc=max(abs(c.x),max(abs(c.y),abs(c.z)));
+    mat3 d=mat3(0.);
+    if (ma>0. && mb>0. && mc>0. && !isinf(ma) && !isinf(mb) && !isinf(mc)) {
+        int ea=wtScaleExp(ma),eb=wtScaleExp(mb),ec=wtScaleExp(mc);
+        vec3 sa=wtPow2V3(a,-ea),sb=wtPow2V3(b,-eb),sc=wtPow2V3(c,-ec);
+        vec3 k=cross(sb,sc);
+        float det=dot(sa,k);
+        if (abs(det)>1.e-30) {
+            float inv=1./det;
+            d=mat3(wtPow2V3(k*inv,-ea),wtPow2V3(cross(sc,sa)*inv,-eb),wtPow2V3(cross(sa,sb)*inv,-ec));
+        }
+    }
     return Pose(mat3(a,b,c),d,m.offset.xyz+t*(m.closeOffset.xyz-m.offset.xyz));
 }
 struct Surface {

@@ -213,7 +213,9 @@ static double det3_seg_d(const double x[3],const double y[3],const double z[3]) 
 // 1/det, and adjugate*inv_det), exact cubic minimum |det(A + u*D)|, and a
 // relative float32 cancellation floor so RNE rounding cannot zero/flip det.
 static bool segment_pose_safe(Pose p0,Pose p1) {
-  static const double SafeMax=1.0e37,Eps32=1.1920929e-7;
+  // Keep column entries and dual entries within 2^120 so neither M nor M^-T
+  // can overflow float32 or flush to subnormal on Vulkan FTZ devices.
+  static const double SafeMax=1.0e37,SafeCol=1.3292279957849159e36,Eps32=1.1920929e-7;
   if (!finite3(p0.b.x) || !finite3(p0.b.y) || !finite3(p0.b.z) || !finite3(p0.o) ||
       !finite3(p1.b.x) || !finite3(p1.b.y) || !finite3(p1.b.z) || !finite3(p1.o))
     return false;
@@ -225,7 +227,7 @@ static bool segment_pose_safe(Pose p0,Pose p1) {
     for (int r=0;r<3;r++) {
       a[k][r]=c0[k][r]; b[k][r]=c1[k][r]; d[k][r]=b[k][r]-a[k][r];
       double mx=fabs(a[k][r])>fabs(b[k][r]) ? fabs(a[k][r]) : fabs(b[k][r]);
-      if (!isfinite(d[k][r]) || mx>SafeMax || fabs(d[k][r])>SafeMax) return false;
+      if (!isfinite(d[k][r]) || mx>SafeCol || fabs(d[k][r])>SafeMax) return false;
       m[k][r]=mx;
     }
   }
@@ -290,7 +292,7 @@ static bool segment_pose_safe(Pose p0,Pose p1) {
   double floor_det=rel_floor>1.e-24 ? rel_floor : 1.e-24;
   if (!(dmin>floor_det)) return false;
   double inv=1.0/dmin;
-  return isfinite(inv) && inv<=SafeMax && isfinite(cmax*inv) && cmax*inv<=SafeMax;
+  return isfinite(inv) && inv<=SafeMax && isfinite(cmax*inv) && cmax*inv<=SafeCol;
 }
 
 static bool col_dot_safe(Axes b) {

@@ -37,6 +37,28 @@ bool covered(uint id,uint tri,vec2 q,Ray r) {
     key=hash32((key+a.y)^b.y);
     return alpha>number(hash32((key+a.z)^b.z));
 }
+// `precise` helpers live outside loops to emit SPIR-V NoContraction cleanly
+// on glslang 16. Use Veltkamp-Dekker TwoProd (pure mul/add/sub, no OpExtInst
+// Fma) because glslang omits NoContraction on Fma and Mesa NIR can fold
+// fma(a,b,-(a*b)) to 0.
+vec2 wtTwoSum(float a,float b) {
+    precise float s=a+b;
+    precise float v=s-a;
+    precise float e=(a-(s-v))+(b-v);
+    return vec2(s,e);
+}
+// Exact compensated 3-term sum: (basisM * ap) + origin - rayO.
+// Preserves precision both when origin ~ rayO (Z=2^20, local 0.1 vs 0.125)
+// and when (basisM * ap) ~ -origin (local -2^20, origin +2^20, rayO 2^-6).
+vec3 wtSum3Rel(vec3 a,vec3 b,vec3 c) {
+    vec2 s0=wtTwoSum(b.x,c.x),t0=wtTwoSum(s0.x,a.x);
+    vec2 s1=wtTwoSum(b.y,c.y),t1=wtTwoSum(s1.x,a.y);
+    vec2 s2=wtTwoSum(b.z,c.z),t2=wtTwoSum(s2.x,a.z);
+    precise float rx=t0.x+(t0.y+s0.y);
+    precise float ry=t1.x+(t1.y+s1.y);
+    precise float rz=t2.x+(t2.y+s2.y);
+    return vec3(rx,ry,rz);
+}
 // Fixed-function and Woop ray-query intersectors can report a small positive
 // t for a triangle at or behind the ray origin when the ray's dominant axis
 // runs along a wide, high-aspect-ratio triangle (e.g. a 200 x 0.12 strip).
@@ -49,30 +71,26 @@ bool triHitBehind(uint id,uint tri,Ray r) {
     Pose mp=poseAt(objects[id],rayTime);
     mat3 tr=mp.basis;
     vec3 e0=tr*(p1-p0),e1=tr*(p2-p1),e2=tr*(p0-p2);
-    float l0=dot(e0,e0),l1=dot(e1,e1),l2=dot(e2,e2);
+    float me=max(peak(abs(e0)),max(peak(abs(e1)),peak(abs(e2))));
+    if (!(me>0.) || isinf(me)) return false;
+    int ee=wtScaleExp(me);
+    vec3 s0=wtPow2V3(e0,-ee),s1=wtPow2V3(e1,-ee),s2=wtPow2V3(e2,-ee);
+    float l0=dot(s0,s0),l1=dot(s1,s1),l2=dot(s2,s2);
     vec3 ng,ap;
     if (l0>=l1 && l0>=l2) { ng=cross(e1,e2); ap=p2; }
     else if (l1>=l2) { ng=cross(e2,e0); ap=p0; }
     else { ng=cross(e0,e1); ap=p1; }
-    vec3 rel=tr*ap+(mp.origin-r.o);
+    vec3 rel=wtSum3Rel(tr*ap,mp.origin,-r.o);
+    vec3 absAp=abs(tr[0]*ap.x)+abs(tr[1]*ap.y)+abs(tr[2]*ap.z);
     float dn=dot(r.d,ng),num=dot(rel,ng);
     if (!(abs(dn)>=1.e-30 && abs(dn)<1.e30 && abs(num)<1.e30)) return false;
-    return num==0. || (num<0.)!=(dn<0.);
+    float errNum=8.e-7*dot(abs(rel)+absAp,abs(ng));
+    return (num==0. && errNum==0.) || ((num<0.)!=(dn<0.) && abs(num)>errNum);
 }
 float nextRayT(float t) {
     if (t<1.1754944e-38) return 1.1754944e-38;
     uint bits=floatBitsToUint(t);
     return bits>=0x7f7ffffeu ? 3.4028234e38 : uintBitsToFloat(bits+1u);
-}
-// `precise` helpers live outside loops to emit SPIR-V NoContraction cleanly
-// on glslang 16. Use Veltkamp-Dekker TwoProd (pure mul/add/sub, no OpExtInst
-// Fma) because glslang omits NoContraction on Fma and Mesa NIR can fold
-// fma(a,b,-(a*b)) to 0.
-vec2 wtTwoSum(float a,float b) {
-    precise float s=a+b;
-    precise float v=s-a;
-    precise float e=(a-(s-v))+(b-v);
-    return vec2(s,e);
 }
 vec2 wtSplit(float a) {
     precise float c=4097.*a;
@@ -93,32 +111,6 @@ vec2 wtTwoProd(float a,float b) {
     precise float t3=sa.y*sb.y;
     precise float e=e2+t3;
     return vec2(p,e);
-}
-int wtScaleExp(float mag) {
-    int e=0;
-    if (mag<1.e-30) {
-        frexp(mag*1.8446744e19,e);
-        e-=64;
-    } else frexp(mag,e);
-    return e;
-}
-float wtPow2(float x,int e) {
-    int e1=clamp(e,-100,100);
-    e-=e1;
-    int e2=clamp(e,-100,100);
-    return ldexp(ldexp(ldexp(x,e1),e2),clamp(e-e2,-100,100));
-}
-vec2 wtPow2V2(vec2 v,int e) {
-    int e1=clamp(e,-100,100);
-    e-=e1;
-    int e2=clamp(e,-100,100);
-    return ldexp(ldexp(ldexp(v,ivec2(e1)),ivec2(e2)),ivec2(clamp(e-e2,-100,100)));
-}
-vec3 wtPow2V3(vec3 v,int e) {
-    int e1=clamp(e,-100,100);
-    e-=e1;
-    int e2=clamp(e,-100,100);
-    return ldexp(ldexp(ldexp(v,ivec3(e1)),ivec3(e2)),ivec3(clamp(e-e2,-100,100)));
 }
 // Exact power-of-two row/column rescaling keeps all Veltkamp-Dekker products
 // in normal float32 range across every finite scale (2^-126..2^+127) with
@@ -211,21 +203,28 @@ float wtEdge(vec2 p,vec2 q) {
     return flip ? -e : e;
 }
 // Plane-equation hit distance from the two shortest edges anchored at their
-// shared vertex using ray-relative origin (origin - r.o) FIRST so large world
-// translations (e.g. Z = 2^20) never cancel local vertex offsets, and Z-scaled
-// static panels never suffer scale*inv_scale round-trip error. Also returns -1
-// for behind-origin hits (matching triHitBehind) so hasMoving never needs retries.
-float triPlaneT(mat3 basisM,vec3 relO,vec3 d,vec3 p0,vec3 p1,vec3 p2,float fallback) {
+// shared vertex using exact compensated 3-term sum wtSum3Rel(basisM*ap, origin, -rayO)
+// so neither large world translations nor opposing local/translation offsets lose
+// precision, and behind-origin (-1) is only returned when sign is certified beyond
+// float32 rounding uncertainty.
+float triPlaneT(mat3 basisM,vec3 origin,vec3 rayO,vec3 d,vec3 p0,vec3 p1,vec3 p2,float fallback) {
     vec3 e0=basisM*(p1-p0),e1=basisM*(p2-p1),e2=basisM*(p0-p2);
-    float l0=dot(e0,e0),l1=dot(e1,e1),l2=dot(e2,e2);
+    float me=max(peak(abs(e0)),max(peak(abs(e1)),peak(abs(e2))));
+    if (!(me>0.) || isinf(me)) return fallback;
+    int ee=wtScaleExp(me);
+    vec3 s0=wtPow2V3(e0,-ee),s1=wtPow2V3(e1,-ee),s2=wtPow2V3(e2,-ee);
+    float l0=dot(s0,s0),l1=dot(s1,s1),l2=dot(s2,s2);
     vec3 ng,ap;
     if (l0>=l1 && l0>=l2) { ng=cross(e1,e2); ap=p2; }
     else if (l1>=l2) { ng=cross(e2,e0); ap=p0; }
     else { ng=cross(e0,e1); ap=p1; }
-    vec3 rel=basisM*ap+relO;
+    vec3 rel=wtSum3Rel(basisM*ap,origin,-rayO);
+    vec3 absAp=abs(basisM[0]*ap.x)+abs(basisM[1]*ap.y)+abs(basisM[2]*ap.z);
     float dn=dot(d,ng),num=dot(rel,ng);
     if (abs(dn)>=1.e-30 && abs(dn)<1.e30 && abs(num)<1.e30) {
-        if (num==0. || (num<0.)!=(dn<0.)) return -1.;
+        float errNum=8.e-7*dot(abs(rel)+absAp,abs(ng));
+        if ((num==0. && errNum==0.) || ((num<0.)!=(dn<0.) && abs(num)>errNum)) return -1.;
+        if (num==0. || (num<0.)!=(dn<0.)) return fallback;
         return num/dn;
     }
     return fallback;
@@ -246,17 +245,32 @@ bool hitWins(float dist,uint id,uint tri,float bestT,uint winId,uint winTri) {
     if (winId==none) return true;
     return id<winId || (id==winId && tri<winTri);
 }
+bool movSeenOrMark(uint slot,inout uvec4 s0,inout uvec4 s1) {
+    uint bit=1u<<(slot&31u),w=slot>>5u;
+    uint cur=w<4u ? (w==0u ? s0.x : (w==1u ? s0.y : (w==2u ? s0.z : s0.w)))
+                  : (w==4u ? s1.x : (w==5u ? s1.y : (w==6u ? s1.z : s1.w)));
+    if ((cur&bit)!=0u) return true;
+    if (w==0u) s0.x|=bit;
+    else if (w==1u) s0.y|=bit;
+    else if (w==2u) s0.z|=bit;
+    else if (w==3u) s0.w|=bit;
+    else if (w==4u) s1.x|=bit;
+    else if (w==5u) s1.y|=bit;
+    else if (w==6u) s1.z|=bit;
+    else s1.w|=bit;
+    return false;
+}
 bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inout uint winTri,
                uint skip,bool anyHit,inout bool skipped,out vec2 bestUv,out uint bestTri) {
     bestUv=vec2(0); bestTri=none;
-    uint cur=cam.tree[cam.top+id];
+    uint cur=cam.tree[cam.top+2u*id];
     if (cur==none) return false;
     Object m=objects[id];
     Pose mp=poseAt(m,rayTime);
-    vec3 relO=mp.origin-r.o;
-    vec3 o=(-relO)*mp.dual;
+    vec3 o=(r.o-mp.origin)*mp.dual;
     vec3 d=r.d*mp.dual;
     if (any(isnan(o)) || any(isinf(o)) || any(isnan(d)) || any(isinf(d))) return false;
+    vec3 oErr=2.e-7*abs(o);
     vec3 invD=1./mix(vec3(1.),d,greaterThan(abs(d),vec3(1.e-37)));
     vec3 ad=abs(d);
     uint kz=ad.x>=ad.y && ad.x>=ad.z ? 0u : (ad.y>=ad.z ? 1u : 2u);
@@ -274,7 +288,7 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
         uint list=indices[cur+3u];
         vec3 hi=vec3(uintBitsToFloat(indices[cur+4u]),uintBitsToFloat(indices[cur+5u]),uintBitsToFloat(indices[cur+6u]));
         uint esc=indices[cur+7u];
-        if (!slabHit(lo,hi,o,d,invD,start,bestT)) {
+        if (!slabHit(lo-oErr,hi+oErr,o,d,invD,start,bestT)) {
             cur=esc; continue;
         }
         if (list==none) { cur+=8u; continue; }
@@ -284,10 +298,16 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
             uint tri=indices[list+1u+j];
             uvec3 ix=corners(id,tri);
             vec3 v0=vertices[ix.x].a.xyz,v1=vertices[ix.y].a.xyz,v2=vertices[ix.z].a.xyz;
-            float mv=max(peak(abs(v0)),max(peak(abs(v1)),peak(abs(v2))));
-            if (!(mv>0.) || isinf(mv)) continue;
-            int ev=wtScaleExp(mv);
-            vec3 v0s=wtPow2V3(v0,-ev),v1s=wtPow2V3(v1,-ev),v2s=wtPow2V3(v2,-ev);
+            // Per-axis power-of-two rescaling preserves huge-aspect triangles
+            // (e.g. X ~ 2^75, Y ~ 2^-76) without underflowing the minor axis.
+            vec3 amax=max(abs(v0),max(abs(v1),abs(v2)));
+            if (any(isnan(amax)) || any(isinf(amax))) continue;
+            int ex=amax.x>0. ? wtScaleExp(amax.x) : 0;
+            int ey=amax.y>0. ? wtScaleExp(amax.y) : 0;
+            int ez=amax.z>0. ? wtScaleExp(amax.z) : 0;
+            vec3 v0s=vec3(wtPow2(v0.x,-ex),wtPow2(v0.y,-ey),wtPow2(v0.z,-ez));
+            vec3 v1s=vec3(wtPow2(v1.x,-ex),wtPow2(v1.y,-ey),wtPow2(v1.z,-ez));
+            vec3 v2s=vec3(wtPow2(v2.x,-ex),wtPow2(v2.y,-ey),wtPow2(v2.z,-ez));
             vec3 e0=v1s-v0s,e1=v2s-v0s;
             float me0=peak(abs(e0)),me1=peak(abs(e1));
             if (!(me0>0.) || !(me1>0.)) continue;
@@ -300,11 +320,17 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
             vec2 pa=wtProj(va[kx],va[ky],va[kz],sx,sy);
             vec2 pb=wtProj(vb[kx],vb[ky],vb[kz],sx,sy);
             vec2 pc=wtProj(vc[kx],vc[ky],vc[kz],sx,sy);
-            float pm=max(max(max(abs(pa.x),abs(pa.y)),max(abs(pb.x),abs(pb.y))),max(abs(pc.x),abs(pc.y)));
-            if (isnan(pm) || isinf(pm)) continue;
-            if (pm>0.) {
-                int ep=wtScaleExp(pm);
-                pa=wtPow2V2(pa,-ep); pb=wtPow2V2(pb,-ep); pc=wtPow2V2(pc,-ep);
+            // Independent per-axis power-of-two rescaling multiplies all three
+            // edge determinants (u0, u1, u2) by the exact same positive factor 2^-(px+py).
+            vec2 pmax=max(abs(pa),max(abs(pb),abs(pc)));
+            if (any(isnan(pmax)) || any(isinf(pmax))) continue;
+            if (pmax.x>0.) {
+                int epx=wtScaleExp(pmax.x);
+                pa.x=wtPow2(pa.x,-epx); pb.x=wtPow2(pb.x,-epx); pc.x=wtPow2(pc.x,-epx);
+            }
+            if (pmax.y>0.) {
+                int epy=wtScaleExp(pmax.y);
+                pa.y=wtPow2(pa.y,-epy); pb.y=wtPow2(pb.y,-epy); pc.y=wtPow2(pc.y,-epy);
             }
             float u0=wtEdge(pc,pb);
             float u1=wtEdge(pa,pc);
@@ -313,7 +339,7 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
             float det=wtSum3(u0,u1,u2);
             if (!(det!=0.) || isnan(det) || isinf(det)) continue;
             float tw=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
-            float dist=triPlaneT(mp.basis,relO,r.d,v0,v1,v2,tw);
+            float dist=triPlaneT(mp.basis,mp.origin,r.o,r.d,v0,v1,v2,tw);
             if (isnan(dist) || isinf(dist) || !(dist>start && dist<=bestT)) continue;
             if (!hitWins(dist,id,tri,bestT,winId,winTri)) continue;
             float bu=u1/det,bv=u2/det;
@@ -328,59 +354,86 @@ bool movingHit(uint id,Ray r,float start,inout float bestT,inout uint winId,inou
     }
     return hitAny;
 }
-// Evaluate a static triangle's exact ray-relative world-space plane distance
+// Evaluate a static triangle's exact compensated world-space plane distance
 // (matching movingHit) so Z-scaling round-trips, large world translations,
-// and hardware RT rounding never skew exact t == end boundaries or ties.
+// opposing local/translation offsets, and hardware RT rounding stay exact.
 float staticTriT(uint id,uint tri,Ray r,float fallback) {
     Object m=objects[id];
     mat3 basisM=mat3(m.x.xyz,m.y.xyz,m.z.xyz);
     uvec3 ix=corners(id,tri);
-    float t=triPlaneT(basisM,m.offset.xyz-r.o,r.d,
+    float t=triPlaneT(basisM,m.offset.xyz,r.o,r.d,
                       vertices[ix.x].a.xyz,vertices[ix.y].a.xyz,vertices[ix.z].a.xyz,fallback);
     return (isnan(t) || isinf(t)) ? fallback : t;
 }
-Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,inout bool skipped) {
+Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,bool testMoving,
+                 inout bool skipped,inout bool staticBehind,inout float staticBehindT) {
+    staticBehind=false; staticBehindT=end;
     if (hasMoving) {
         if (!(end>start)) return Hit(end,vec2(0),none,none);
-        float qStart=start<=0. ? 0. : max(0.,start*.9999-1.e-5);
+        bool exactStatic=(cam.mode&0x40000000u)!=0u;
+        float qStart=exactStatic ? (start<=0. ? 0. : max(0.,start*.9999-1.e-5))
+                                 : (start<=0. ? 0. : nextRayT(start));
         float qEnd=min(3.4028234e38,max(end,end*1.0001+1.e-5));
         if (!(qEnd>=qStart)) return Hit(end,vec2(0),none,none);
         rayQueryEXT query;
-        // Force all static triangles through the candidate loop without calling
-        // ConfirmIntersectionEXT or relying on unguaranteed hardware candT bounds:
-        // static blockers at exact t == end are never discarded by tMax, behind-origin
-        // hits are rejected directly inside triPlaneT, and all coincident static and
-        // moving draws reach exact ray-relative world-space (t, id, tri) arbitration.
-        rayQueryInitializeEXT(query,scene,gl_RayFlagsNoOpaqueEXT,mask,r.o,qStart,r.d,qEnd);
+        // When exactStatic is set, all static candidates fit in the dispatch budget
+        // and pass through exact (exactT, id, tri) arbitration. Otherwise opaque
+        // static triangles run in fixed-function RT hardware (zero shader candidate
+        // callbacks) and cutout/skip static candidates confirm immediately.
+        uint flags=(exactStatic || skip!=0u) ? gl_RayFlagsNoOpaqueEXT : 0u;
+        rayQueryInitializeEXT(query,scene,flags,mask,r.o,qStart,r.d,qEnd);
         float bestT=end;
         vec2 bestUv=vec2(0);
         uint bestId=none,bestTri=none;
+        uvec4 seen0=uvec4(0u),seen1=uvec4(0u);
         while (rayQueryProceedEXT(query)) {
             uint id=rayQueryGetIntersectionInstanceCustomIndexEXT(query,false);
             if (rayQueryGetIntersectionTypeEXT(query,false)==gl_RayQueryCandidateIntersectionAABBEXT) {
+                if (!testMoving) continue;
+                uint slot=cam.tree[cam.top+2u*id+1u];
+                if (slot>=256u || movSeenOrMark(slot,seen0,seen1)) continue;
                 vec2 uv; uint tri;
                 if (movingHit(id,r,start,bestT,bestId,bestTri,skip,anyHit,skipped,uv,tri)) {
                     bestUv=uv;
                     if (anyHit) { rayQueryTerminateEXT(query); break; }
-                    float cullT=min(qEnd,max(bestT,bestT*1.0001+1.e-5));
-                    float hwLim=rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT
-                                ? qEnd : rayQueryGetIntersectionTEXT(query,true);
-                    if (cullT>=qStart && cullT<hwLim) rayQueryGenerateIntersectionEXT(query,cullT);
                 }
                 continue;
             }
             uint tri=rayQueryGetIntersectionPrimitiveIndexEXT(query,false);
             vec2 uv=rayQueryGetIntersectionBarycentricsEXT(query,false);
             if (!covered(id,tri,uv,r)) continue;
-            float exactT=staticTriT(id,tri,r,rayQueryGetIntersectionTEXT(query,false));
-            if (!(exactT>start && exactT<=bestT)) continue;
-            if (!hitWins(exactT,id,tri,bestT,bestId,bestTri)) continue;
-            if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
-                skipped=true;
-                continue;
+            if (exactStatic) {
+                float exactT=staticTriT(id,tri,r,rayQueryGetIntersectionTEXT(query,false));
+                if (!(exactT>start && exactT<=bestT)) continue;
+                if (!hitWins(exactT,id,tri,bestT,bestId,bestTri)) continue;
+                if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
+                    skipped=true;
+                    continue;
+                }
+                bestT=exactT; bestUv=uv; bestId=id; bestTri=tri;
+                if (anyHit) { rayQueryTerminateEXT(query); break; }
+            } else {
+                if (skip!=0u && objects[id].finish.w==0. && ((uint(objects[id].offset.w)>>1)&255u)==skip) {
+                    skipped=true;
+                    continue;
+                }
+                rayQueryConfirmIntersectionEXT(query);
             }
-            bestT=exactT; bestUv=uv; bestId=id; bestTri=tri;
-            if (anyHit) { rayQueryTerminateEXT(query); break; }
+        }
+        if (!exactStatic && rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionTriangleEXT) {
+            uint sid=rayQueryGetIntersectionInstanceCustomIndexEXT(query,true);
+            uint stri=rayQueryGetIntersectionPrimitiveIndexEXT(query,true);
+            float hwT=rayQueryGetIntersectionTEXT(query,true);
+            float exactT=staticTriT(sid,stri,r,hwT);
+            if (exactT<=start) {
+                if (bestId==none || hwT<bestT) {
+                    staticBehind=true;
+                    staticBehindT=hwT;
+                }
+            } else if (exactT<=bestT && hitWins(exactT,sid,stri,bestT,bestId,bestTri)) {
+                bestT=exactT; bestUv=rayQueryGetIntersectionBarycentricsEXT(query,true);
+                bestId=sid; bestTri=stri;
+            }
         }
         if (bestId==none) return Hit(end,vec2(0),none,none);
         return Hit(bestT,bestUv,bestId,bestTri);
@@ -412,14 +465,23 @@ Hit traceRayOnce(Ray r,uint mask,float start,float end,uint skip,bool anyHit,ino
 Hit traceRaySkipped(Ray r,uint mask,float start,float end,uint skip,bool anyHit,inout bool skipped) {
     float curStart=max(start,0.);
     if (!(end>curStart)) return Hit(end,vec2(0),none,none);
-    // Moving path rejects behind-origin hits directly inside traceRayOnce
-    // (via triPlaneT returning -1), guaranteeing 1 traceRayOnce per query.
-    if (hasMoving) return traceRayOnce(r,mask,curStart,end,skip,anyHit,skipped);
-    bool fast=anyHit;
-    Hit h=Hit(end,vec2(0),none,none);
+    bool fast=anyHit,behind=false;
+    float behindT=end,lim=end;
+    Hit best=Hit(end,vec2(0),none,none);
     // Single rayQueryEXT site keeps SPIR-V and driver JIT compile time small.
     for (uint k=0u;k<9u;k++) {
-        h=traceRayOnce(r,mask,curStart,end,skip,fast,skipped);
+        Hit h=traceRayOnce(r,mask,curStart,lim,skip,fast,k==0u,skipped,behind,behindT);
+        if (hasMoving) {
+            if (h.id!=none && hitWins(h.t,h.id,h.tri,best.t,best.id,best.tri)) {
+                best=h;
+                if (anyHit) return best;
+                lim=best.t;
+            }
+            if (!behind || !(behindT<lim)) return best;
+            curStart=max(nextRayT(curStart),behindT);
+            if (!(lim>curStart)) return best;
+            continue;
+        }
         if (h.id==none || !triHitBehind(h.id,h.tri,r)) return h;
         // When an any-hit query returns a behind-origin triangle, re-query
         // closest-hit from the original start so a nearer real occluder is kept.
@@ -427,7 +489,7 @@ Hit traceRaySkipped(Ray r,uint mask,float start,float end,uint skip,bool anyHit,
         if (!(h.t<end)) return Hit(end,vec2(0),none,none);
         curStart=h.t;
     }
-    return h;
+    return best;
 }
 Hit traceRay(Ray r,uint mask,float start,float end,uint skip,bool anyHit) {
     bool skipped=false;
