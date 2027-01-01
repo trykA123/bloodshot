@@ -68,12 +68,67 @@ static uint64_t moving_bvh_words(const World *w) {
   return words;
 }
 
+// Provable upper bound on traceRaySkipped queries per pixel sample from the
+// active shader loops in integrate.glsl, query.glsl, pane.glsl, subsurface.glsl,
+// surface.glsl, and path.comp.
+static uint64_t queries_per_sample(const World *w,unsigned depth,unsigned bits) {
+  bool has_sources=w->light_count>0u || w->dome!=NULL;
+  uint64_t vis_steps=0;
+  if (has_sources) {
+    if (!(bits&ClearShadow)) {
+      vis_steps=1;
+    } else {
+      // Every transparent-shadow caster that is NOT thin-walled glass capped by
+      // `++transHits > 8` can continue visibilityFrom up to 32 iterations.
+      bool uncapped_clear=(bits&PaneOn)!=0u;
+      if (!uncapped_clear) {
+        for (unsigned j=0;j<w->count;j++) {
+          const Material *m=&w->objects[j].m;
+          int kind=(int)m->finish.w;
+          if (kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL) { uncapped_clear=true; break; }
+          if (m->medium.w>1.f) {
+            bool thin_ts=kind==BS_DRAW_INSTANCE && (((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) &&
+                         m->media.w>0.f && m->lamp.w>0.f;
+            if (!thin_ts) { uncapped_clear=true; break; }
+          }
+        }
+      }
+      vis_steps=uncapped_clear ? 32u : 9u;
+    }
+  }
+  uint64_t pane_dust=0;
+  if (bits&PaneOn) {
+    for (unsigned j=0;j<w->count;j++) {
+      const Material *m=&w->objects[j].m;
+      if (m->finish.w==BS_DRAW_PANE && m->lamp.x>0.f) { pane_dust=w->light_count; break; }
+    }
+  }
+  // Per-bounce queries: 1 main ray + max(direct shadow walk, glass glint) +
+  // optional fiberExit / walkPanes (+ paneDust) / applySubsurface.
+  uint64_t step_direct=1u+vis_steps;
+  uint64_t step_glass=(bits&GlassOn) ? 2u : 1u;
+  uint64_t per_step=step_direct>step_glass ? step_direct : step_glass;
+  if (bits&FiberOn) per_step+=1u;
+  if (bits&PaneOn) per_step+=32u+32u*pane_dust*vis_steps;
+  if (bits&SkinOn) per_step+=512u;
+  uint64_t total=((uint64_t)depth+1u)*per_step;
+  if ((bits&GlassOn) && w->c[BS_CAM_SPLIT_GLASS]>0.f && depth>0u) {
+    // Glass split at depth 0 skips direct() on step 0 and runs 2 branches of `depth` steps.
+    uint64_t step0=step_glass+((bits&PaneOn) ? 32u+32u*pane_dust*vis_steps : 0u);
+    uint64_t split_total=step0+2ull*(uint64_t)depth*per_step;
+    if (split_total>total) total=split_total;
+  }
+  if (w->contact_range>0.f) total+=1u;
+  if (w->c[BS_CAM_ADAPTIVE_ERROR]>0.f || w->c[BS_CAM_OPAQUE_SPP]>0.f) total+=2u;
+  return total;
+}
+
 // Bound worst-case moving-mesh Rope-BVH work per single queue submission so
 // overlapping or high-leaf moving draws cannot trigger a GPU TDR timeout.
 // Cap both per-ray linear leaf/mesh work and per-dispatch worst-case triangle
-// tests (<= 128M) and total node+triangle ops (<= 256M), failing closed when
-// even the minimum 1-row, 1-spp dispatch exceeds budget.
-static const char *moving_work_budget(const World *w,unsigned width,unsigned depth,unsigned *paths_out) {
+// tests (<= 128M) and total node+triangle ops (<= 256M) using the provable
+// shader query bound, failing closed when even 1-row, 1-spp exceeds budget.
+static const char *moving_work_budget(const World *w,unsigned width,unsigned depth,unsigned bits,unsigned *paths_out) {
   static const uint64_t MaxDispTris=134217728ull,MaxDispOps=268435456ull;
   unsigned nmeshes=w->bank->ns/4u;
   uint32_t *mesh_leaf=calloc(nmeshes ? nmeshes : 1u,sizeof *mesh_leaf);
@@ -101,14 +156,18 @@ static const char *moving_work_budget(const World *w,unsigned width,unsigned dep
     }
   }
   free(mesh_leaf);
-  uint64_t rays=(uint64_t)depth+1u;
+  uint64_t queries=queries_per_sample(w,depth,bits);
   uint64_t limit=1048576ull/((uint64_t)depth+1u);
   if (total_tris) {
-    uint64_t by_tris=MaxDispTris/(rays*total_tris);
+    if (queries>MaxDispTris/total_tris)
+      return "Vulkan moving instance complexity exceeds dispatch budget";
+    uint64_t by_tris=MaxDispTris/(queries*total_tris);
     if (by_tris<limit) limit=by_tris;
   }
   if (total_ops) {
-    uint64_t by_ops=MaxDispOps/(rays*total_ops);
+    if (queries>MaxDispOps/total_ops)
+      return "Vulkan moving instance complexity exceeds dispatch budget";
+    uint64_t by_ops=MaxDispOps/(queries*total_ops);
     if (by_ops<limit) limit=by_ops;
   }
   if (limit<(uint64_t)width)
@@ -224,7 +283,7 @@ static const char *vk_supports(const Exposure *e,unsigned *bits) {
   // stellar meter / limb budget).
   if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted|HoldoutOn|TriOn|SpecAaOn|FuzzOn|PomOn|PrintOn|CamMotionOn|ScatterOn|MistOn|PrioOn|AirOn|SkinOn|PaneOn|DetailOn|RockOn;
   if (key&MovingOn)
-    BS_CHECK(moving_work_budget(w,e->width,(unsigned)c[BS_CAM_BOUNCES],NULL));
+    BS_CHECK(moving_work_budget(w,e->width,(unsigned)c[BS_CAM_BOUNCES],key,NULL));
   *bits=key;
   return NULL;
 }
@@ -245,7 +304,7 @@ static const char *capacity(const Vulkan *v,const Exposure *e,unsigned bits) {
     uint64_t bvh=moving_bvh_words(w);
     if (bvh==UINT64_MAX || bvh>limit/4 || (uint64_t)w->bank->ni+bvh>limit/4 || (uint64_t)w->bank->ni+bvh>=UINT32_MAX)
       return "Vulkan scene exceeds storage buffer range";
-    BS_CHECK(moving_work_budget(w,e->width,(unsigned)w->c[BS_CAM_BOUNCES],NULL));
+    BS_CHECK(moving_work_budget(w,e->width,(unsigned)w->c[BS_CAM_BOUNCES],bits,NULL));
   }
   size_t sky=w->dome ? (size_t)w->dome->width*w->dome->height : 0;
   if (BS_MAP_PLANES*2*w->maps->used+sky+1>limit/sizeof(V4))
@@ -431,7 +490,7 @@ static const char *expose(Vulkan *v,VkDenoise *dn,Exposure *e,uint64_t owner,uns
   // throttle only when recycling command buffers. No pixels cross the bus
   // between sample batches, and the running sums retain Sobol order.
   unsigned paths=1048576u/(depth+1u);
-  if (bits&MovingOn) BS_CHECK(moving_work_budget(e->world,e->width,depth,&paths));
+  if (bits&MovingOn) BS_CHECK(moving_work_budget(e->world,e->width,depth,bits,&paths));
   if (!paths) paths=1u;
   unsigned batch=paths/e->width;
   if (!batch) batch=1;

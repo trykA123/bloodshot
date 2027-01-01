@@ -210,9 +210,10 @@ static double det3_seg_d(const double x[3],const double y[3],const double z[3]) 
 
 // Bound every float32 intermediate in poseAt() across the entire continuous
 // interval u in [0, 1] (lerp, cross products, determinant partial sums,
-// 1/det, and adjugate*inv_det), plus exact cubic minimum |det(A + u*D)|.
+// 1/det, and adjugate*inv_det), exact cubic minimum |det(A + u*D)|, and a
+// relative float32 cancellation floor so RNE rounding cannot zero/flip det.
 static bool segment_pose_safe(Pose p0,Pose p1) {
-  static const double SafeMax=1.7e38;
+  static const double SafeMax=1.0e37,Eps32=1.1920929e-7;
   if (!finite3(p0.b.x) || !finite3(p0.b.y) || !finite3(p0.b.z) || !finite3(p0.o) ||
       !finite3(p1.b.x) || !finite3(p1.b.y) || !finite3(p1.b.z) || !finite3(p1.o))
     return false;
@@ -271,13 +272,15 @@ static bool segment_pose_safe(Pose p0,Pose p1) {
       if (fabs(val)<dmin) dmin=fabs(val);
     }
   }
-  if (!(dmin>1.e-29)) return false;
+  double rel_floor=64.0*Eps32*dmax;
+  double floor_det=rel_floor>1.e-24 ? rel_floor : 1.e-24;
+  if (!(dmin>floor_det)) return false;
   double inv=1.0/dmin;
   return isfinite(inv) && inv<=SafeMax && isfinite(cmax*inv) && cmax*inv<=SafeMax;
 }
 
 static bool col_dot_safe(Axes b) {
-  static const double SafeMax=1.7e38;
+  static const double SafeMax=1.0e37;
   const V c[3]={b.x,b.y,b.z};
   for (int k=0;k<3;k++) {
     double n2=(double)c[k].x*c[k].x+(double)c[k].y*c[k].y+(double)c[k].z*c[k].z;

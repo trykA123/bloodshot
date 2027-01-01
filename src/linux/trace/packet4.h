@@ -67,6 +67,7 @@ static inline bool tri_plane_t(V d,V v0,V v1,V v2,V a,V b,V c,float *out) {
   return false;
 }
 static inline float wt_edge(float px,float py,float qx,float qy) {
+#pragma clang fp contract(off)
   // Guard identical endpoints: FMA contraction of x*y - y*x can be nonzero.
   if (px==qx && py==qy) return 0.f;
   bool flip=(px>qx) || (px==qx && py>qy);
@@ -289,6 +290,7 @@ static inline unsigned mask4(I4 valid) {
   return __builtin_bit_cast(unsigned char,__builtin_convertvector(valid,Bits4))&15;
 }
 static inline V4 wt_edge4_f32(V4 px,V4 py,V4 qx,V4 qy,I4 *diff_out) {
+#pragma clang fp contract(off)
   // Guard identical endpoints (including inactive zeroed lanes): FMA
   // contraction of x*y - y*x yields a nonzero rounding residual.
   I4 diff=(px!=qx)|(py!=qy);
