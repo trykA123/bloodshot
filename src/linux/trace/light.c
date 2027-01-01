@@ -477,12 +477,15 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       if (peak(tau)<1.e-6f) return rgb(0);
     } else return rgb(0);
     // Match BSDF transmitted-ray surface offset (pt_offset(&sf, -sf.geometric))
-    // so shadow rays never leap over ignored occluders immediately behind slabs.
+    // whenever it is tighter than the ray-parameter step, so shadow rays agree
+    // with BSDF rays behind slabs without skipping dielectric exits at large Z.
+    float step_eps=hi(0x1p-19f,h.t*0x1p-18f);
     if (!stepped_ignore && !pt_is_sphere_hit(w,h.id) && !o->null_med) {
       Surface sf=pt_surface(w,h,(Ray){p,d},time,0,(Axes){0},false,false);
       V next_p=pt_offset(&sf,-sf.geometric);
       float fwd=dot(next_p-sf.p,d);
-      if (dot(sf.geometric,sf.geometric)>.5f && dot(next_p-sf.p,-sf.geometric)>0.f && fwd>=0.f && isfinite(fwd)) {
+      if (dot(sf.geometric,sf.geometric)>.5f && dot(next_p-sf.p,-sf.geometric)>0.f &&
+          fwd>=0.f && fwd<step_eps && isfinite(fwd)) {
         float adv=h.t+fwd;
         walked+=adv;
         p=next_p;
@@ -496,7 +499,7 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
         continue;
       }
     }
-    start=h.t+hi(0x1p-19f,h.t*0x1p-18f);
+    start=h.t+step_eps;
     if (start>=end)
       return star ? rgb(0) : ((has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
   }

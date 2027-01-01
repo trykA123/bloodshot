@@ -440,6 +440,39 @@ priv fn vk_moving_render_cases(dir: str, mode: str)
     s_slab_off.moving_instance(panel, Transform3D.at(v3(80.0, 0.0, 0.0)), Transform3D.at(v3(80.5, 0.0, 0.0)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
     s_slab_off.push_area_light(panel, AreaLight { position: v3(0.0, 0.0, 16.0), target: v3(0.0, 0.0, -16.0), width: 14.0, height: 14.0, flux: v3(4000.0, 4000.0, 4000.0), ignore: 7u8 })
     save_parity_case(dir, mode, "moving_shadow_slab_offset", g, s_slab_off, 4u32, 4u32)?
+
+    // 15. Large-Z absorbing dielectric exit face (Codex R10 #3):
+    // +Z shadow ray from z = 4095 through absorbing dielectric faces at z = 4096 and
+    // z = 4096.0625 to light at z = 4115 MUST hit the exit face (exp(-2*0.0625) = 0.88),
+    // never leaping to 4096.125 and absorbing through ~19 units of air (exp(-38) ~ 0).
+    let g_exit = Geometry3D {}
+    let ep = g_exit.add(Mesh3D.panel())
+    let m_exit = Mesh3D {}
+    let nz_neg = v3(0.0, 0.0, -1.0)
+    let nz_pos = v3(0.0, 0.0, 1.0)
+    m_exit.vertex(v3(-6.0, -6.0, 0.0), nz_neg, 0.0, 0.0)
+    m_exit.vertex(v3(6.0, -6.0, 0.0), nz_neg, 1.0, 0.0)
+    m_exit.vertex(v3(6.0, 6.0, 0.0), nz_neg, 1.0, 1.0)
+    m_exit.vertex(v3(-6.0, 6.0, 0.0), nz_neg, 0.0, 1.0)
+    m_exit.triangle(0, 2, 1)
+    m_exit.triangle(0, 3, 2)
+    m_exit.vertex(v3(-6.0, -6.0, 0.0625), nz_pos, 0.0, 0.0)
+    m_exit.vertex(v3(6.0, -6.0, 0.0625), nz_pos, 1.0, 0.0)
+    m_exit.vertex(v3(6.0, 6.0, 0.0625), nz_pos, 1.0, 1.0)
+    m_exit.vertex(v3(-6.0, 6.0, 0.0625), nz_pos, 0.0, 1.0)
+    m_exit.triangle(4, 5, 6)
+    m_exit.triangle(4, 6, 7)
+    let id_exit = g_exit.add(move m_exit)
+    let s_exit = Scene3D {}
+    s_exit.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4095.5), target: v3(0.0, 0.0, 4095.0), focus_distance: 0.5, fov_y_deg: 20.0 },
+        Trace3D { sample_key: .Some(1237u64), spp: 16u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0) },
+    )
+    s_exit.instance(ep, Transform3D.at(v3(0.0, 0.0, 4095.0)).scaled(8.0, 8.0, 1.0), Material3D { albedo: v3(0.9, 0.9, 0.9), roughness: 0.8 })
+    s_exit.instance(id_exit, Transform3D.at(v3(0.0, 0.0, 4096.0)), Material3D { albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0, transparent_shadows: true, sigma_a: v3(0.0, 2.0, 2.0) })
+    s_exit.moving_instance(ep, Transform3D.at(v3(40.0, 0.0, 4095.0)), Transform3D.at(v3(40.5, 0.0, 4095.0)), Material3D { albedo: v3(0.5, 0.5, 0.5) })
+    s_exit.push_area_light(ep, AreaLight { position: v3(0.0, 0.0, 4115.0), target: v3(0.0, 0.0, 4095.0), width: 6.0, height: 6.0, flux: v3(4000.0, 4000.0, 4000.0) })
+    save_parity_case(dir, mode, "moving_shadow_dielectric_exit", g_exit, s_exit, 4u32, 4u32)?
 }
 
 test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere match Linux CPU" {
@@ -487,7 +520,7 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
             "moving_exact_end_hit", "moving_exact_end_miss",
             "moving_static_exact_end_hit", "moving_static_exact_end_miss",
             "moving_repack_f2", "moving_repack_f3", "moving_2d_tile",
-            "moving_shadow_slab_offset",
+            "moving_shadow_slab_offset", "moving_shadow_dielectric_exit",
         ] {
             let bits = parse_vulkan_variant(vk_log, name) ?? 0u32
             assert (bits & VK_MOVING_BIT) == VK_MOVING_BIT
@@ -521,6 +554,11 @@ test "bloodshot: Vulkan moving_instance, moving_instance_trs, and rolling_sphere
         // Degenerate moving triangles must produce zero false hits (pure green backdrop, zero red).
         let deg_mean = openpbr_mean(read_le_floats("${dir}/vulkan_moving_degenerate_tri.bin")?)
         assert deg_mean.x < 1.0e-5 && deg_mean.y > 0.99
+
+        // Large-Z absorbing dielectric exit (z = 4096..4096.0625) must hit exit face:
+        // green/blue transmission exp(-2*0.0625) ~ 0.88 of red (NOT exp(-38) ~ 0).
+        let exit_mean = openpbr_mean(read_le_floats("${dir}/vulkan_moving_shadow_dielectric_exit.bin")?)
+        assert exit_mean.x > 0.2 && exit_mean.y > 0.75f32 * exit_mean.x && exit_mean.z > 0.75f32 * exit_mean.x
 
         // Boundary hit at exact t == end must occlude (dark); t > end must miss (lit), for BOTH moving and static blockers.
         let bnd_hit = openpbr_mean(read_le_floats("${dir}/vulkan_moving_exact_end_hit.bin")?)

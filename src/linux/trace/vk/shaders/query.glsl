@@ -647,8 +647,11 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
                 }
             }
         } else return vec4(0);
-        // Match integrate.glsl:429 surfOffset(s, -s.geometric) continuation so shadow
-        // traversal and transmitted BSDF rays agree on occluders immediately behind slabs.
+        // Match integrate.glsl:429 surfOffset(s, -s.geometric) continuation whenever
+        // it is tighter than the ray-parameter step, so shadow rays agree with BSDF
+        // rays behind slabs near the origin without skipping thin dielectric exits
+        // at large world coordinates (e.g. z = 4096..4096.0625).
+        float stepEps=max(1./524288.,h.t/262144.);
         uvec3 sx=corners(h.id,h.tri);
         vec3 sp0=vertices[sx.x].a.xyz,sp1=vertices[sx.y].a.xyz,sp2=vertices[sx.z].a.xyz;
         Pose smp=poseAt(m,rayTime);
@@ -661,7 +664,7 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
         vec3 hitP=smp.origin+str*slp;
         vec3 nextO=offsetErr(hitP,-sg,dot(abs(sg),swerr)/524288.);
         float fwd=dot(nextO-hitP,r.d);
-        if (dot(sg,sg)>.5 && dot(nextO-hitP,-sg)>0. && fwd>=0.) {
+        if (dot(sg,sg)>.5 && dot(nextO-hitP,-sg)>0. && fwd>=0. && fwd<stepEps) {
             walked+=h.t+fwd;
             r.o=nextO;
             start=0.;
@@ -670,7 +673,7 @@ vec4 visibilityFrom(Ray r,float start,float dist,uint skip,uint starId,out float
                 if (!(end>0.)) return vec4(trans*lastStretch(media,segStart,origEnd),skipped ? 1. : 0.);
             }
         } else {
-            start=h.t+max(1./524288.,h.t/262144.);
+            start=h.t+stepEps;
             if (start>=end) return isStar ? vec4(0) : vec4(trans*lastStretch(media,segStart,origEnd),skipped ? 1. : 0.);
         }
     }
